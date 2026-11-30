@@ -124,7 +124,7 @@ class SeleniumTaskRunner(BaseTaskRunner):
             os.getcwd(), 'browser_data', self.log_tag, str(self.task.id), self.task.username
         )
 
-    def _init_browser(self, *, window_size: tuple[int, int] | None = None):
+    def _init_browser(self, *, window_size: tuple[int, int] | None = None, extra_args: tuple[str, ...] = ()):
         try:
             from selenium import webdriver
             from selenium.webdriver.chrome.options import Options
@@ -144,6 +144,8 @@ class SeleniumTaskRunner(BaseTaskRunner):
             options.add_argument(f'--window-size={window_size[0]},{window_size[1]}')
         options.add_argument('--start-maximized')
         options.add_argument('--no-sandbox')
+        for arg in extra_args:
+            options.add_argument(arg)
 
         from utils.chromedriver_manager import get_chromedriver_path
 
