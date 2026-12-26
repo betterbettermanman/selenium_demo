@@ -11,13 +11,16 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from urllib.parse import unquote
 
+from services.ai_answer_service import AiAnswerError, AiAnswerService
+from services.quiz_config import get_quiz_config
 from services.runners.selenium_runner import SeleniumTaskRunner
-from services.task_runner import register_runner
+from services.task_runner import register_runner, update_task_fields
 
 LOGIN_URL = 'https://iam.pt.ouchn.cn/am/UI/Login'
 PORTAL_URL = 'https://menhu.pt.ouchn.cn/site/ouchnPc/index'
@@ -28,6 +31,7 @@ ACTIVITY_URL_TMPL = (
 COURSE_ID_PATTERN = re.compile(r'/course/(\d+)')
 MANUAL_CAPTCHA_SECONDS = 180
 VIDEO_FAIL_LIMIT = 3
+QUIZ_FAIL_LIMIT = 2
 LOGIN_ERROR_MARKERS = (
     '密码错误',
     '用户名或密码',
@@ -83,6 +87,25 @@ def pending_videos(items: list[dict]) -> list[dict]:
     return pending
 
 
+def pending_quizzes(items: list[dict]) -> list[dict]:
+    """去重并保留课程目录中的测验活动。已完成测验也要采集，便于获得全量题目。"""
+    result = []
+    seen = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        activity_id = str(item.get('id') or '').strip()
+        if not activity_id or activity_id in seen:
+            continue
+        seen.add(activity_id)
+        result.append({
+            'id': activity_id,
+            'title': (item.get('title') or activity_id).strip() or activity_id,
+            'complete': bool(item.get('complete')),
+        })
+    return result
+
+
 @register_runner('GKXX')
 class GkxxTaskRunner(SeleniumTaskRunner):
     """国家开放大学：登录后播放指定课程中未完成的视频。"""
@@ -96,7 +119,12 @@ class GkxxTaskRunner(SeleniumTaskRunner):
         self._geetest_ban_clicks = 0
         self._last_ban_click = 0.0
         self._failed_counts: dict[str, int] = {}
+        self._quiz_failed_counts: dict[str, int] = {}
         self._played_ids: set[str] = set()
+        self.quiz_config = get_quiz_config('GKXX')
+        self.ai_profile = None
+        self.ai_answer_service = AiAnswerService()
+        self._quiz_snapshot: list[dict] = []
 
     def run_main(self):
         self._log_info(
@@ -108,10 +136,13 @@ class GkxxTaskRunner(SeleniumTaskRunner):
             self._init_browser(window_size=(1920, 1080))
             self._ensure_logged_in(max_rounds=5)
             self._open_course()
+            self._collect_and_analyze_quizzes()
             self._play_course_loop()
             self._sync_task_status()
         except Exception:
             self._log_exception('任务 id=%s 执行失败', self.task.id)
+            if self._quiz_snapshot:
+                self._save_quiz_snapshot(status='failed')
             self._handle_run_exception()
             raise
         finally:
@@ -119,6 +150,25 @@ class GkxxTaskRunner(SeleniumTaskRunner):
 
     def _prepare_config(self):
         self.course_id = parse_course_id(self.task.class_id)
+        if str(getattr(self.task, 'quiz_analysis_enabled', '0')) == '1':
+            from models.ai_profile import AiProfile
+            from models.course import Course
+
+            course = Course.query.filter_by(
+                website_code=self.website.code, class_id=self.task.class_id
+            ).first()
+            profile_id = getattr(course, 'ai_profile_id', None) if course else None
+            self.ai_profile = AiProfile.query.get(profile_id) if profile_id else None
+            if not self.ai_profile or self.ai_profile.enabled != '1':
+                raise RuntimeError('已开启专题测验分析，但课程未绑定启用的 AI 配置')
+            self.quiz_config['enabled'] = True
+            self.ai_answer_service = AiAnswerService(self.ai_profile, enabled=True)
+            self._log_info(
+                'AI 测验配置 profile=%s model=%s auto_submit=%s',
+                self.ai_profile.name, self.ai_profile.model, self.quiz_config.get('auto_submit'),
+            )
+        else:
+            self.quiz_config['enabled'] = False
         self._log_info('课程 courseId=%s', self.course_id)
 
     def _browser_user_data_dir(self) -> str:
@@ -330,6 +380,264 @@ class GkxxTaskRunner(SeleniumTaskRunner):
         for marker in PROFILE_GATE_MARKERS:
             if marker in text:
                 raise RuntimeError(f'登录后需要人工处理：{marker}')
+
+    # --------------------------------------------------------------- quizzes
+    def _collect_and_analyze_quizzes(self):
+        """扫描课程中的专题测验并交给独立 AI 服务分析。
+
+        默认只采集和分析，不自动提交；只有显式设置 AI_QUIZ_AUTO_SUBMIT=1
+        才会回填并提交答案。这样题目结构可以先验证，避免模型误答直接提交。
+        """
+        if not self.quiz_config.get('enabled'):
+            self._log_info('AI 专题测验未启用，跳过测验扫描')
+            return
+
+        self._expand_modules()
+        time.sleep(1)
+        quizzes = self._scan_quizzes()
+        self._log_info('发现专题测验 %s 个', len(quizzes))
+        self._save_quiz_snapshot(status='running', total_activities=len(quizzes))
+        for quiz in quizzes:
+            if self._stopped:
+                return
+            quiz_id = quiz['id']
+            if self._quiz_failed_counts.get(quiz_id, 0) >= QUIZ_FAIL_LIMIT:
+                raise RuntimeError(f'专题测验处理失败次数过多：{quiz["title"]}')
+            try:
+                result = self._analyze_one_quiz(quiz)
+                if result:
+                    self._quiz_snapshot.append(result)
+                    self._save_quiz_snapshot(status='running', total_activities=len(quizzes))
+            except AiAnswerError:
+                self._quiz_failed_counts[quiz_id] = self._quiz_failed_counts.get(quiz_id, 0) + 1
+                self._log_exception('AI 分析专题测验失败 title=%s', quiz['title'])
+                raise
+            except Exception:
+                self._quiz_failed_counts[quiz_id] = self._quiz_failed_counts.get(quiz_id, 0) + 1
+                self._log_exception('处理专题测验失败 title=%s', quiz['title'])
+                raise
+        self._save_quiz_snapshot(status='completed', total_activities=len(quizzes))
+
+    def _scan_quizzes(self) -> list[dict]:
+        """从课程目录识别测验活动，不依赖单一版本的前端 class 名称。"""
+        markers = list(self.quiz_config.get('activity_markers') or ())
+        try:
+            items = self.driver.execute_script(
+                """
+                const markers = arguments[0].map(x => String(x).toLowerCase());
+                const result = [];
+                document.querySelectorAll('.learning-activity').forEach(function (el, index) {
+                    const summary = el.querySelector('.activity-summary');
+                    const raw = [
+                        el.getAttribute('data-type') || '',
+                        el.getAttribute('data-activity-type') || '',
+                        summary ? summary.getAttribute('ng-switch-when') || '' : '',
+                        el.className || '',
+                        el.innerText || ''
+                    ].join(' ').toLowerCase();
+                    if (!markers.some(marker => raw.includes(marker))) return;
+                    const id = (el.id || '').replace(/\\D/g, '') ||
+                        el.getAttribute('data-id') || String(index + 1);
+                    const titleNode = el.querySelector('.activity-title .title, .activity-title, .title');
+                    result.push({
+                        id: String(id),
+                        title: ((titleNode ? titleNode.textContent : el.innerText) || '').trim()
+                            .replace(/\\s+/g, ' ').slice(0, 300),
+                        complete: !!el.querySelector('.completeness.full'),
+                    });
+                });
+                return result;
+                """,
+                markers,
+            )
+        except Exception:
+            self._log_exception('扫描专题测验失败')
+            return []
+        return pending_quizzes(items or [])
+
+    def _analyze_one_quiz(self, quiz: dict) -> dict | None:
+        self._log_info('开始处理专题测验 id=%s title=%s', quiz['id'], quiz['title'])
+        before = set(self.driver.window_handles)
+        self._click_activity(quiz['id'])
+        quiz_window = self._switch_new_window(before)
+        if not quiz_window:
+            quiz_window = self.driver.current_window_handle
+        time.sleep(2)
+        questions = self._extract_quiz_questions()
+        if not questions:
+            self._return_to_course(quiz_window if quiz_window != self.course_window else None)
+            raise AiAnswerError(f'未能从专题测验「{quiz["title"]}」提取题目')
+        answers = self.ai_answer_service.analyze(
+            course_name=self._get_target_course_name() or self.course_id,
+            quiz_title=quiz['title'],
+            questions=questions,
+        )
+        answer_map = {str(item['question_id']): item for item in answers}
+        analyzed_questions = []
+        for question in questions:
+            item = dict(question)
+            item['answer'] = answer_map.get(str(question.get('id')))
+            analyzed_questions.append(item)
+        result = {
+            'id': quiz['id'],
+            'title': quiz['title'],
+            'profile_id': getattr(self.ai_profile, 'id', None),
+            'model': getattr(self.ai_answer_service, 'model', None),
+            'status': 'analyzed' if answers else 'collected',
+            'question_count': len(questions),
+            'answer_count': len(answers),
+            'auto_submit': bool(self.quiz_config.get('auto_submit')),
+            'questions': analyzed_questions,
+            'answers': answers,
+        }
+        self._log_info(
+            'AI 分析完成测验=%s 题目=%s 答案=%s auto_submit=%s',
+            quiz['title'], len(questions), len(answers), self.quiz_config.get('auto_submit'),
+        )
+        if self.quiz_config.get('auto_submit'):
+            if len(answers) != len(questions):
+                raise AiAnswerError(
+                    f'专题测验「{quiz["title"]}」AI 只回答了 {len(answers)}/{len(questions)} 题，停止提交'
+                )
+            self._fill_quiz_answers(questions, answers)
+            self._submit_quiz()
+            if not self._wait_quiz_complete(quiz['id']):
+                raise RuntimeError(f'专题测验「{quiz["title"]}」提交后未确认完成')
+        else:
+            self._log_warning('AI_QUIZ_AUTO_SUBMIT=0，仅保存分析结果，不提交测验：%s', quiz['title'])
+        self._return_to_course(quiz_window if quiz_window != self.course_window else None)
+        return result
+
+    def _extract_quiz_questions(self) -> list[dict]:
+        selectors = list(self.quiz_config.get('question_selectors') or ())
+        max_questions = int(self.quiz_config.get('max_questions') or 200)
+        try:
+            return self.driver.execute_script(
+                """
+                const selectors = arguments[0];
+                const maxQuestions = arguments[1];
+                const text = el => ((el && (el.innerText || el.textContent)) || '')
+                    .replace(/\\s+/g, ' ').trim();
+                let nodes = [];
+                selectors.forEach(sel => document.querySelectorAll(sel).forEach(el => nodes.push(el)));
+                const unique = [];
+                const seen = new Set();
+                nodes.forEach(el => {
+                    if (seen.has(el)) return;
+                    seen.add(el);
+                    // 丢弃嵌套在更大的候选题容器里的重复节点。
+                    if (unique.some(parent => parent.contains(el))) return;
+                    for (let i = unique.length - 1; i >= 0; i--) {
+                        if (el.contains(unique[i])) unique.splice(i, 1);
+                    }
+                    unique.push(el);
+                });
+                return unique.slice(0, maxQuestions).map((el, index) => {
+                    const inputNodes = Array.from(el.querySelectorAll('input[type=radio], input[type=checkbox]'));
+                    let optionNodes = Array.from(el.querySelectorAll(
+                        'label, .option, .answer-item, [class*="option"], li'
+                    ));
+                    optionNodes = optionNodes.filter(opt => text(opt) &&
+                        !optionNodes.some(other => other !== opt && other.contains(opt)));
+                    if (!optionNodes.length && inputNodes.length) optionNodes = inputNodes;
+                    const titleNode = el.querySelector(
+                        '.question-title, .question-stem, .stem, .title, h3, h4'
+                    );
+                    const qtext = text(titleNode) || text(el).slice(0, 1000);
+                    const type = inputNodes.some(input => input.type === 'checkbox') ? 'multiple' : 'single';
+                    const id = el.getAttribute('data-question-id') || el.id || String(index + 1);
+                    return {
+                        id: String(id), type, text: qtext,
+                        options: optionNodes.map((opt, optionIndex) => ({
+                            index: optionIndex, text: text(opt).slice(0, 500),
+                        })).filter(opt => opt.text),
+                    };
+                }).filter(q => q.text && q.options.length >= 2);
+                """,
+                selectors,
+                max_questions,
+            ) or []
+        except Exception as exc:
+            raise AiAnswerError(f'提取专题测验题目失败: {exc}') from exc
+
+    def _fill_quiz_answers(self, questions: list[dict], answers: list[dict]):
+        answer_map = {str(item['question_id']): item for item in answers}
+        try:
+            self.driver.execute_script(
+                """
+                const questions = arguments[0];
+                const answerMap = arguments[1];
+                const selectors = ['.question-item', '.test-question', '.question',
+                    '[class*="question-item"]', '[class*="question-content"]', '[data-question-id]'];
+                let nodes = [];
+                selectors.forEach(sel => document.querySelectorAll(sel).forEach(el => nodes.push(el)));
+                const unique = [...new Set(nodes)].filter((el, i, arr) =>
+                    !arr.some(other => other !== el && other.contains(el)));
+                questions.forEach((question, qIndex) => {
+                    const answer = answerMap[String(question.id)];
+                    const el = unique.find(node =>
+                        String(node.getAttribute('data-question-id') || node.id || '') === String(question.id)
+                    ) || unique[qIndex];
+                    if (!el || !answer) return;
+                    const options = Array.from(el.querySelectorAll(
+                        'label, .option, .answer-item, [class*="option"], li'
+                    )).filter(opt => (opt.innerText || opt.textContent || '').trim());
+                    answer.option_indexes.forEach(index => {
+                        const option = options[index];
+                        if (!option) return;
+                        const input = option.matches('input') ? option : option.querySelector('input');
+                        if (input) input.click(); else option.click();
+                    });
+                });
+                """,
+                questions,
+                answer_map,
+            )
+        except Exception as exc:
+            raise AiAnswerError(f'回填专题测验答案失败: {exc}') from exc
+
+    def _submit_quiz(self):
+        clicked = self.driver.execute_script(
+            """
+            const nodes = Array.from(document.querySelectorAll('button, a, input[type=submit]'));
+            const labels = ['提交答案', '提交试卷', '交卷', '提交', '完成测验'];
+            for (const node of nodes) {
+                const value = (node.innerText || node.value || '').replace(/\\s/g, '');
+                if (labels.some(label => value === label || value.includes(label))) {
+                    node.click(); return true;
+                }
+            }
+            return false;
+            """
+        )
+        if not clicked:
+            raise RuntimeError('专题测验页面未找到提交按钮')
+        time.sleep(2)
+
+    def _wait_quiz_complete(self, quiz_id: str) -> bool:
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if self._stopped:
+                return False
+            if any(item.get('id') == quiz_id and item.get('complete') for item in self._scan_quizzes()):
+                return True
+            body = self._page_text()
+            if any(mark in body for mark in ('提交成功', '测验完成', '已完成', '成绩')):
+                return True
+            time.sleep(1)
+        return False
+
+    def _save_quiz_snapshot(self, *, status='completed', total_activities=None):
+        # 只保存测验结构和答案，不保存账号、密码、cookie 或页面源码。
+        try:
+            update_task_fields(self.task, quiz_analysis={
+                'status': status,
+                'items': self._quiz_snapshot,
+                'total_activities': total_activities if total_activities is not None else len(self._quiz_snapshot),
+                'analyzed_activities': sum(1 for item in self._quiz_snapshot if item.get('status') == 'analyzed'),
+            })
+        except Exception:
+            self._log_exception('保存专题测验分析结果失败')
 
     # ------------------------------------------------------------------ course
     def _open_course(self):

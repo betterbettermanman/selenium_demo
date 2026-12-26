@@ -5,15 +5,15 @@
 站点：https://www.sedu.net/student/#/login
 参考：selenium_demo/四川省继续教育网/main.py
 
-范围：自动登录 + 按 task.courses 配置播放目标课；暂不处理考试。
+范围：自动登录 + 按 task.courses 配置播放目标课；needExam=true 时视频学完后自动考试。
 登录态：localStorage STUDENT-TOKEN。
 
 课表配置示例（task.courses）：
 [
-  {"targetId": "xxx", "name": "构建“1+4+N”培育体系，助力教师成长", "status": "0"},
-  {"targetId": "yyy", "name": "另一门课", "status": "1"}
+  {"targetId": "xxx", "name": "构建“1+4+N”培育体系，助力教师成长", "status": "0", "needExam": false},
+  {"targetId": "yyy", "name": "另一门需要考试的课", "status": "0", "needExam": true}
 ]
-status: "1"=已完成，其它=未完成。只播放未完成项，播完回写 status=1 并更新 progress。
+status: "1"=已完成，其它=未完成。needExam 缺省为不考试；要考试的课须等站点变为待发证/已完成才回写 status=1。
 """
 import base64
 import os
@@ -31,6 +31,12 @@ SCGX_BASE_URL = 'https://www.sedu.net/student/'
 # 学员端课表、公需详情都在这个站点；真正播放页是详情里「去学习」新开的 pcStudyUrl
 SCGX_STUDENT_PORTAL = 'sedu.net/student'
 SCGX_DONE_PAGE_KEYWORDS = ('已学完', '学习完成', '已完成学习')
+NEED_EXAM_TRUE_VALUES = {'1', 'true', 'yes', 'on'}
+SCGX_NO_EXAM_DONE_STATUSES = ('待考试', '待发证', '已完成')
+SCGX_EXAM_DONE_STATUSES = ('待发证', '已完成')
+EXAM_FAIL_LIMIT = 2
+EXAM_MAX_QUESTIONS = 200
+JUDGE_OPTION_TOKENS = {'正确', '错误', '对', '错'}
 
 
 def lesson_percent_done(progress_text: str) -> bool:
@@ -45,6 +51,82 @@ def is_student_portal(url: str) -> bool:
     return SCGX_STUDENT_PORTAL in (url or '')
 
 
+def parse_need_exam(value) -> bool:
+    """课表 needExam：仅明确真值视为需要考试，缺省为不考试。"""
+    if value is True or value == 1:
+        return True
+    return str(value or '').strip().lower() in NEED_EXAM_TRUE_VALUES
+
+
+def decide_target_action(*, need_exam: bool, process: str, status: str) -> str:
+    """根据是否考试、站点进度和状态，决定 done / exam / study / wait。"""
+    process = (process or '').strip()
+    status = (status or '').strip()
+    if not need_exam:
+        if process == '100.00%' or status in SCGX_NO_EXAM_DONE_STATUSES:
+            return 'done'
+        return 'study'
+    if status in SCGX_EXAM_DONE_STATUSES:
+        return 'done'
+    if status == '待考试':
+        return 'exam'
+    if process == '100.00%':
+        return 'wait'
+    return 'study'
+
+
+def mark_course_item_done(item: dict, *, target_id: str, name: str) -> tuple[dict, bool]:
+    """匹配目标课后把 status 置为 1，并保留 needExam 等原字段。"""
+    item_id = str(item.get('targetId') or item.get('id') or '').strip()
+    item_name = str(item.get('name') or item.get('title') or '').strip()
+    matched = False
+    if target_id and item_id and item_id == target_id:
+        matched = True
+    elif name and item_name and (name in item_name or item_name in name):
+        matched = True
+    if matched and str(item.get('status', '0')) != '1':
+        return {**item, 'status': '1'}, True
+    return item, False
+
+
+def require_exam_ai_profile(*, need_exam: bool, course, profile) -> None:
+    """需要考试时，课程必须绑定已启用的 AI 测验配置。"""
+    if not need_exam:
+        return
+    if not course or not getattr(course, 'ai_profile_id', None):
+        raise RuntimeError('存在需要考试的目标课，但课程未绑定 AI 测验配置')
+    if not profile or str(getattr(profile, 'enabled', '0')) != '1':
+        raise RuntimeError('存在需要考试的目标课，但课程未绑定启用的 AI 测验配置')
+
+
+def pick_exam_link_index(link_texts: list[str]) -> int | None:
+    """优先按文字找考试入口，找不到则回退到第 3 个链接。"""
+    texts = list(link_texts or [])
+    for index, text in enumerate(texts):
+        if '考试' in (text or ''):
+            return index
+    if len(texts) >= 3:
+        return 2
+    return None
+
+
+def classify_exam_question(*, has_checkbox: bool, option_texts: list[str]) -> str:
+    """按页面控件判断题型：multiple / judge / single。"""
+    if has_checkbox:
+        return 'multiple'
+    texts = [(text or '').strip() for text in option_texts or [] if (text or '').strip()]
+    stripped = {re.sub(r'^[A-FＡ-Ｆ][\.、．\s]*', '', text) for text in texts}
+    if stripped and stripped <= JUDGE_OPTION_TOKENS:
+        return 'judge'
+    if len(texts) == 2 and any(token in ''.join(texts) for token in ('正确', '错误')):
+        return 'judge'
+    return 'single'
+
+
+def exam_fail_limit_reached(count: int) -> bool:
+    return int(count or 0) >= EXAM_FAIL_LIMIT
+
+
 @register_runner('SCGX')
 class ScgxTaskRunner(SeleniumTaskRunner):
     """四川省继续教育网（sedu.net）学员端执行器。"""
@@ -57,6 +139,11 @@ class ScgxTaskRunner(SeleniumTaskRunner):
         self._spa_booted = False
         self.current_target_id = ''
         self.current_target_name = ''
+        self.current_need_exam = False
+        self.ai_profile = None
+        self.ai_answer_service = None
+        self._exam_failed_counts: dict[str, int] = {}
+        self._exam_in_progress = False
 
     def run_main(self):
         self._log_info(
@@ -64,6 +151,7 @@ class ScgxTaskRunner(SeleniumTaskRunner):
             self.task.id, self.task.username, self.task.is_head,
         )
         try:
+            self._prepare_exam_ai()
             self._init_browser(window_size=(1920, 1080))
             self._ensure_logged_in(max_rounds=8)
             self._open_home()
@@ -77,6 +165,27 @@ class ScgxTaskRunner(SeleniumTaskRunner):
             raise
         finally:
             self._finalize_run()
+
+    def _prepare_exam_ai(self):
+        need_exam = any(course.get('needExam') for course in self._get_course_configs())
+        if not need_exam:
+            return
+        from models.ai_profile import AiProfile
+        from models.course import Course
+        from services.ai_answer_service import AiAnswerService
+
+        course = Course.query.filter_by(
+            website_code=self.website.code, class_id=self.task.class_id
+        ).first()
+        profile_id = getattr(course, 'ai_profile_id', None) if course else None
+        profile = AiProfile.query.get(profile_id) if profile_id else None
+        require_exam_ai_profile(need_exam=True, course=course, profile=profile)
+        self.ai_profile = profile
+        self.ai_answer_service = AiAnswerService(profile, enabled=True)
+        self._log_info(
+            '已加载考试 AI 配置 profile=%s model=%s',
+            profile.name, profile.model,
+        )
 
     # ------------------------------------------------------------------ login
     def _is_logged_in(self) -> bool:
@@ -358,12 +467,14 @@ class ScgxTaskRunner(SeleniumTaskRunner):
                     'targetId': target_id,
                     'name': name,
                     'status': str(item.get('status', '0')),
+                    'needExam': parse_need_exam(item.get('needExam')),
                 })
             elif isinstance(item, str) and item.strip():
                 result.append({
                     'targetId': '',
                     'name': item.strip(),
                     'status': '0',
+                    'needExam': False,
                 })
         return result
 
@@ -396,17 +507,14 @@ class ScgxTaskRunner(SeleniumTaskRunner):
             if not isinstance(item, dict):
                 updated.append(item)
                 continue
-            item_id = str(item.get('targetId') or item.get('id') or '').strip()
-            item_name = str(item.get('name') or item.get('title') or '').strip()
-            matched = False
-            if target_id and item_id and item_id == target_id:
-                matched = True
-            elif name and item_name and (name in item_name or item_name in name):
-                matched = True
-            if matched and str(item.get('status', '0')) != '1':
-                item = {**item, 'status': '1'}
+            item, item_changed = mark_course_item_done(item, target_id=target_id, name=name)
+            if item_changed:
                 changed = True
-                self._log_info('已更新课表播放状态 targetId=%s name=%s -> 1', item_id, item_name)
+                self._log_info(
+                    '已更新课表播放状态 targetId=%s name=%s -> 1',
+                    item.get('targetId') or item.get('id'),
+                    item.get('name') or item.get('title'),
+                )
             updated.append(item)
 
         if changed:
@@ -452,54 +560,78 @@ class ScgxTaskRunner(SeleniumTaskRunner):
             )
         self.list_window = self.driver.current_window_handle
 
+    def _read_course_row(self, tr):
+        from selenium.webdriver.common.by import By
+
+        tds = tr.find_elements(By.TAG_NAME, 'td')
+        if len(tds) < 8:
+            return None
+        name = ''
+        status = ''
+        process = ''
+        try:
+            name = (tds[1].find_element(By.TAG_NAME, 'div').text or '').strip()
+            status = (tds[6].find_element(By.TAG_NAME, 'div').text or '').strip()
+            process = (tds[4].find_element(By.TAG_NAME, 'div').text or '').strip()
+        except Exception:
+            try:
+                status = (tds[6].text or '').strip()
+                name = (tds[1].text or '').strip() if len(tds) > 1 else ''
+                process = (tds[4].text or '').strip() if len(tds) > 4 else ''
+            except Exception:
+                return None
+        return {
+            'name': name,
+            'status': status,
+            'process': process,
+            'links': tds[7].find_elements(By.TAG_NAME, 'a'),
+        }
+
     def _find_pending_study_link(self, target: dict | None = None):
         """
-        返回 (课程名, 链接, 站点进度, 站点状态) 或 None。
-        若传入 target，只匹配 targetId/name 对应行。
+        返回 (action, 课程名, 链接, 站点进度, 站点状态) 或 None。
+        action 为 study / exam。若传入 target，只匹配 targetId/name 对应行。
         """
         from selenium.webdriver.common.by import By
 
         table = self.driver.find_element(By.CLASS_NAME, 'el-table__body-wrapper')
+        need_exam = bool((target or {}).get('needExam'))
         for tr in table.find_elements(By.TAG_NAME, 'tr'):
-            tds = tr.find_elements(By.TAG_NAME, 'td')
-            if len(tds) < 8:
+            row = self._read_course_row(tr)
+            if not row:
                 continue
-            name = ''
-            status = ''
-            process = ''
-            try:
-                name = (tds[1].find_element(By.TAG_NAME, 'div').text or '').strip()
-                status = (tds[6].find_element(By.TAG_NAME, 'div').text or '').strip()
-                process = (tds[4].find_element(By.TAG_NAME, 'div').text or '').strip()
-            except Exception:
-                try:
-                    status = (tds[6].text or '').strip()
-                    name = (tds[1].text or '').strip() if len(tds) > 1 else ''
-                except Exception:
-                    continue
+            name = row['name']
+            status = row['status']
+            process = row['process']
+            a_tags = row['links']
 
             self._log_info('课表行: %s | 进度=%s | 状态=%s', name.replace('\n', ' / '), process, status)
 
             if not self._row_matches_target(name, target):
                 continue
 
-            # 站点已学完：同步课表状态，不点进去
-            if process == '100.00%' or status in ('待考试', '待发证', '已完成'):
+            action = decide_target_action(need_exam=need_exam, process=process, status=status)
+            if action == 'done':
                 self._log_info('目标课站点已完成: %s', name.replace('\n', ' / '))
                 if target:
                     self._mark_target_done(target.get('targetId', ''), target.get('name', ''))
                 return None
-
-            if status == '待考试':
-                self._log_info('跳过待考试课程: %s', name.replace('\n', ' / '))
-                if target:
-                    self._mark_target_done(target.get('targetId', ''), target.get('name', ''))
+            if action == 'wait':
+                self._log_info('目标课视频已完成，等待站点进入待考试: %s', name.replace('\n', ' / '))
                 return None
+            if action == 'exam':
+                link_texts = [(a.text or '').strip() for a in a_tags]
+                self._log_info('考试入口链接: %s', link_texts)
+                link_index = pick_exam_link_index(link_texts)
+                if link_index is None or link_index >= len(a_tags):
+                    self._log_warning('未找到考试入口: %s | links=%s', name.replace('\n', ' / '), link_texts)
+                    self._record_exam_failure(target, '未找到考试入口')
+                    return None
+                return 'exam', name, a_tags[link_index], process, status
 
-            a_tags = tds[7].find_elements(By.TAG_NAME, 'a')
             if not a_tags:
                 continue
-            return name, a_tags[0], process, status
+            return 'study', name, a_tags[0], process, status
         return None
 
     def _open_home(self):
@@ -510,6 +642,10 @@ class ScgxTaskRunner(SeleniumTaskRunner):
             return
         try:
             self._open_home_locked()
+        except Exception:
+            self._log_exception('打开课程或考试流程失败')
+            self.is_running = False
+            raise
         finally:
             self._open_home_lock.release()
 
@@ -533,7 +669,7 @@ class ScgxTaskRunner(SeleniumTaskRunner):
         self._sync_courses_progress()
 
         configs = self._get_course_configs()
-        course_name = link = process = status = None
+        action = course_name = link = process = status = None
         target = None
 
         # 可能连续遇到「站点已学完」的目标课，需循环标记并找下一门
@@ -548,17 +684,17 @@ class ScgxTaskRunner(SeleniumTaskRunner):
 
             if target:
                 self._log_info(
-                    '当前目标课 targetId=%s name=%s',
-                    target.get('targetId'), target.get('name'),
+                    '当前目标课 targetId=%s name=%s needExam=%s',
+                    target.get('targetId'), target.get('name'), target.get('needExam'),
                 )
 
             found = self._find_pending_study_link(target)
             if found is not None:
-                course_name, link, process, status = found
+                action, course_name, link, process, status = found
                 break
 
             if not configs:
-                self._log_info('无待学习课程，标记任务完成（考试不处理）')
+                self._log_info('无待学习课程，标记任务完成')
                 self._mark_course_complete()
                 return
 
@@ -573,6 +709,12 @@ class ScgxTaskRunner(SeleniumTaskRunner):
                 or nxt.get('name') != target.get('name')
             ):
                 continue
+            if nxt.get('needExam'):
+                self._log_info(
+                    '目标课尚未达到可完成状态，稍后重试 targetId=%s name=%s',
+                    nxt.get('targetId'), nxt.get('name'),
+                )
+                return
             self._log_warning(
                 '未在课表中找到可播放的目标课 targetId=%s name=%s',
                 nxt.get('targetId'), nxt.get('name'),
@@ -583,6 +725,14 @@ class ScgxTaskRunner(SeleniumTaskRunner):
 
         self.current_target_id = (target or {}).get('targetId', '') if target else ''
         self.current_target_name = (target or {}).get('name', '') if target else course_name
+        self.current_need_exam = bool((target or {}).get('needExam'))
+        if action == 'exam':
+            self._log_info(
+                '进入考试: %s | 进度=%s | 状态=%s | targetId=%s',
+                course_name.replace('\n', ' / '), process, status, self.current_target_id,
+            )
+            self._take_exam(link, course_name, target)
+            return
         self._log_info(
             '进入课程: %s | 进度=%s | 状态=%s | targetId=%s',
             course_name.replace('\n', ' / '), process, status, self.current_target_id,
@@ -694,10 +844,18 @@ class ScgxTaskRunner(SeleniumTaskRunner):
         ).start()
 
     def _on_current_course_finished(self):
-        """当前课播放完成：回写 status，再打开下一门。"""
+        """当前课播放完成：不考试则回写 status；要考试则回课表确认状态。"""
+        if self.current_need_exam:
+            self._log_info(
+                '目标课视频已完成，等待考试 targetId=%s name=%s',
+                self.current_target_id, self.current_target_name,
+            )
+            self._spawn_open_home()
+            return
         self._mark_target_done(self.current_target_id, self.current_target_name)
         self.current_target_id = ''
         self.current_target_name = ''
+        self.current_need_exam = False
         if self._get_course_configs() and self._get_current_target() is None:
             self._log_info('全部目标课已完成')
             self._mark_course_complete()
@@ -716,6 +874,10 @@ class ScgxTaskRunner(SeleniumTaskRunner):
                     self._ensure_logged_in(max_rounds=5)
                     self._spawn_open_home()
                     time.sleep(20)
+                    continue
+
+                if self._exam_in_progress:
+                    time.sleep(5)
                     continue
 
                 self._try_start_video()
@@ -755,6 +917,424 @@ class ScgxTaskRunner(SeleniumTaskRunner):
                     self._spawn_open_home()
             except Exception as exc:
                 self._log_error('监控异常: %s', exc)
+                if '失败次数过多' in str(exc):
+                    self.is_running = False
+                    break
                 self._spawn_open_home()
 
             time.sleep(30)
+
+    # ------------------------------------------------------------------- exam
+    def _exam_target_key(self, target: dict | None = None) -> str:
+        target = target or {}
+        return str(
+            target.get('targetId')
+            or self.current_target_id
+            or target.get('name')
+            or self.current_target_name
+            or 'unknown'
+        )
+
+    def _record_exam_failure(self, target: dict | None, reason: str):
+        key = self._exam_target_key(target)
+        self._exam_failed_counts[key] = self._exam_failed_counts.get(key, 0) + 1
+        count = self._exam_failed_counts[key]
+        self._log_warning('考试失败 target=%s count=%s reason=%s', key, count, reason)
+        if exam_fail_limit_reached(count):
+            raise RuntimeError(f'目标课考试失败次数过多：{key}，原因：{reason}')
+
+    def _click_element(self, element):
+        try:
+            element.click()
+        except Exception:
+            self.driver.execute_script('arguments[0].click();', element)
+
+    def _find_clickable_by_text(self, keywords: tuple[str, ...]):
+        """优先点文字完全匹配的按钮，避免点到包含该文字的大容器。"""
+        try:
+            element = self.driver.execute_script(
+                """
+                const keywords = arguments[0] || [];
+                const nodes = [...document.querySelectorAll('button, .el-button, a, span')];
+                const visible = (el) => !!(el && (el.offsetParent || el.getClientRects().length));
+                for (const keyword of keywords) {
+                  const exact = nodes.find(el => visible(el) && (el.innerText || '').trim() === keyword);
+                  if (exact) return exact;
+                }
+                for (const keyword of keywords) {
+                  const partial = nodes.find(el => {
+                    const text = (el.innerText || '').trim();
+                    return visible(el) && text.includes(keyword) && text.length <= keyword.length + 6;
+                  });
+                  if (partial) return partial;
+                }
+                return null;
+                """,
+                list(keywords),
+            )
+            return element
+        except Exception:
+            return None
+
+    def _switch_to_new_window(self, before_handles: set[str]) -> bool:
+        time.sleep(2)
+        new_ones = set(self.driver.window_handles) - before_handles
+        if not new_ones:
+            return False
+        self.driver.switch_to.window(next(iter(new_ones)))
+        return True
+
+    def _log_exam_page_snapshot(self, label: str):
+        from selenium.webdriver.common.by import By
+
+        try:
+            url = self.driver.current_url
+        except Exception:
+            url = ''
+        try:
+            title = self.driver.title
+        except Exception:
+            title = ''
+        iframes = []
+        cards = []
+        buttons = []
+        try:
+            iframes = self.driver.find_elements(By.TAG_NAME, 'iframe')
+        except Exception:
+            pass
+        try:
+            cards = self.driver.find_elements(By.CSS_SELECTOR, 'div.el-card__body')
+        except Exception:
+            pass
+        try:
+            buttons = [
+                (el.text or '').strip()
+                for el in self.driver.find_elements(By.CSS_SELECTOR, 'button, a, .el-button')
+                if (el.text or '').strip()
+            ][:20]
+        except Exception:
+            pass
+        radio_count = checkbox_count = 0
+        try:
+            radio_count = len(self.driver.find_elements(By.CSS_SELECTOR, '.el-radio, input[type=radio]'))
+            checkbox_count = len(self.driver.find_elements(By.CSS_SELECTOR, '.el-checkbox, input[type=checkbox]'))
+        except Exception:
+            pass
+        card_preview = []
+        for card in cards[:3]:
+            try:
+                card_preview.append((card.text or '').replace('\n', ' | ')[:120])
+            except Exception:
+                continue
+        body_preview = ''
+        try:
+            body_preview = (self.driver.find_element(By.TAG_NAME, 'body').text or '').replace('\n', ' | ')[:400]
+        except Exception:
+            pass
+        option_html = []
+        action_texts = []
+        try:
+            option_html = self.driver.execute_script(
+                """
+                return [...document.querySelectorAll('.el-radio, .el-checkbox, .el-radio__label, label')]
+                  .slice(0, 8)
+                  .map(el => ({
+                    tag: el.tagName,
+                    cls: el.className,
+                    text: (el.innerText || '').trim().slice(0, 80),
+                    html: (el.outerHTML || '').slice(0, 180)
+                  }));
+                """
+            ) or []
+        except Exception:
+            pass
+        try:
+            action_texts = self.driver.execute_script(
+                """
+                return [...document.querySelectorAll('button, a, .el-button, span')]
+                  .map(el => (el.innerText || '').trim())
+                  .filter(t => /下一题|上一题|交卷|提交|开始考试|确认/.test(t))
+                  .slice(0, 10);
+                """
+            ) or []
+        except Exception:
+            pass
+        self._log_info(
+            '考试页快照[%s] url=%s title=%s iframes=%s cards=%s radios=%s checkboxes=%s actions=%s cardPreview=%s',
+            label, url, title, len(iframes), len(cards), radio_count, checkbox_count, action_texts, card_preview,
+        )
+
+    def _visible_elements(self, css_selector: str):
+        from selenium.webdriver.common.by import By
+
+        visible = []
+        for element in self.driver.find_elements(By.CSS_SELECTOR, css_selector):
+            try:
+                if element.is_displayed():
+                    visible.append(element)
+            except Exception:
+                continue
+        return visible
+
+    def _extract_current_exam_question(self, index: int) -> dict:
+        from selenium.webdriver.common.by import By
+
+        # 新考试页题干在卡片里，选项在卡片外；查找空节点时不要被 implicit wait 拖住。
+        self.driver.implicitly_wait(0)
+        try:
+            cards = self._visible_elements('div.el-card__body')
+            text = (cards[0].text or '').strip() if cards else ''
+            if not text:
+                text = (self.driver.find_element(By.TAG_NAME, 'body').text or '').strip()
+            checkboxes = self._visible_elements('.el-checkbox')
+            radios = self._visible_elements('.el-radio')
+            labels = self._visible_elements('.el-radio__label')
+            has_checkbox = bool(checkboxes)
+            if has_checkbox:
+                option_els = checkboxes
+            elif radios:
+                option_els = radios
+            else:
+                option_els = labels
+            option_texts = [(el.text or '').strip() for el in option_els]
+            if option_els and not any(option_texts):
+                option_texts = ['正确', '错误'][:len(option_els)]
+            if not option_els:
+                self._log_exam_page_snapshot('未找到选项')
+                raise RuntimeError('考试页未找到选项')
+            question_type = classify_exam_question(
+                has_checkbox=has_checkbox,
+                option_texts=option_texts,
+            )
+            return {
+                'id': str(index),
+                'type': 'multiple' if question_type == 'multiple' else 'single',
+                'text': text,
+                'options': [{'text': item} for item in option_texts],
+                '_elements': option_els,
+            }
+        finally:
+            self.driver.implicitly_wait(10)
+
+    def _answer_current_exam_question(self, question: dict, course_name: str):
+        if not self.ai_answer_service:
+            raise RuntimeError('考试 AI 服务未初始化')
+        payload = {key: value for key, value in question.items() if key != '_elements'}
+        answers = self.ai_answer_service.analyze(
+            course_name=course_name or self.current_target_name,
+            quiz_title=course_name or '四川公需考试',
+            questions=[payload],
+        )
+        if not answers:
+            raise RuntimeError(f'AI 未返回第 {question["id"]} 题答案')
+        indexes = answers[0].get('option_indexes') or []
+        elements = question.get('_elements') or []
+        clicked = False
+        for index in indexes:
+            if 0 <= int(index) < len(elements):
+                self._click_element(elements[int(index)])
+                clicked = True
+                time.sleep(0.3)
+        if not clicked:
+            raise RuntimeError(f'第 {question["id"]} 题没有可点击的答案选项')
+        checked = self.driver.execute_script(
+            """
+            return document.querySelectorAll('.el-radio.is-checked, .el-checkbox.is-checked, input[type=radio]:checked, input[type=checkbox]:checked').length;
+            """
+        )
+        if not checked:
+            raise RuntimeError(f'第 {question["id"]} 题点击后未选中任何选项')
+
+    def _is_disabled_element(self, element) -> bool:
+        try:
+            classes = element.get_attribute('class') or ''
+            disabled = element.get_attribute('disabled')
+            aria = element.get_attribute('aria-disabled')
+            return 'is-disabled' in classes or bool(disabled) or aria == 'true'
+        except Exception:
+            return False
+
+    def _current_exam_question_text(self) -> str:
+        cards = self._visible_elements('div.el-card__body')
+        if not cards:
+            return ''
+        return (cards[0].text or '').strip()
+
+    def _goto_next_exam_question(self) -> bool:
+        before = self._current_exam_question_text()
+        nxt = self._find_clickable_by_text(('下一题',))
+        if not nxt or self._is_disabled_element(nxt):
+            return False
+        self._click_element(nxt)
+        if self._wait_exam_question_changed(before):
+            return True
+        current_no = self._exam_question_number(before)
+        if current_no and self._click_exam_question_number(current_no + 1):
+            if self._wait_exam_question_changed(before):
+                return True
+        self._log_warning('点击下一题后题目未切换 before=%s', before[:60])
+        return False
+
+    def _wait_exam_question_changed(self, before: str) -> bool:
+        for _ in range(10):
+            time.sleep(0.3)
+            after = self._current_exam_question_text()
+            if after and after != before:
+                return True
+        return False
+
+    def _exam_question_number(self, text: str) -> int:
+        match = re.search(r'第\s*(\d+)\s*题', text or '')
+        return int(match.group(1)) if match else 0
+
+    def _click_exam_question_number(self, number: int) -> bool:
+        try:
+            return bool(self.driver.execute_script(
+                """
+                const target = String(arguments[0]);
+                const nodes = [...document.querySelectorAll('button, .el-button, a, span, li')];
+                const hit = nodes.find(el => (el.innerText || '').trim() === target && (el.offsetParent || el.getClientRects().length));
+                if (!hit) return false;
+                hit.click();
+                return true;
+                """,
+                number,
+            ))
+        except Exception:
+            return False
+
+    def _submit_exam(self):
+        submit = self._find_clickable_by_text(('提交试卷', '交卷', '提交'))
+        if not submit:
+            raise RuntimeError('未找到交卷按钮')
+        self._click_element(submit)
+        time.sleep(1.2)
+        dialog_info = {}
+        try:
+            dialog_info = self.driver.execute_script(
+                """
+                const box = document.querySelector('.el-message-box, .el-dialog, .el-overlay-dialog');
+                const buttons = [...document.querySelectorAll('.el-message-box button, .el-dialog button, .el-overlay-dialog button')]
+                  .map(el => (el.innerText || '').trim())
+                  .filter(Boolean);
+                return {
+                  text: box ? (box.innerText || '').trim().slice(0, 200) : '',
+                  buttons,
+                  body: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 240)
+                };
+                """
+            ) or {}
+        except Exception:
+            dialog_info = {}
+        self._log_info('交卷点击后 dialog=%s', dialog_info)
+        confirm = self._find_clickable_by_text(('确定提交', '确认提交', '确定', '确认'))
+        if confirm:
+            self._click_element(confirm)
+            time.sleep(1.5)
+        try:
+            after = (self.driver.find_element('tag name', 'body').text or '').replace('\n', ' | ')[:240]
+        except Exception:
+            after = ''
+        self._log_info('交卷确认后 url=%s body=%s', getattr(self.driver, 'current_url', ''), after)
+
+    def _close_exam_window(self):
+        current = None
+        try:
+            current = self.driver.current_window_handle
+        except Exception:
+            current = None
+        try:
+            if self.list_window and current and current != self.list_window:
+                self.driver.close()
+        except Exception:
+            pass
+        handles = list(self.driver.window_handles)
+        if self.list_window and self.list_window in handles:
+            self.driver.switch_to.window(self.list_window)
+        elif handles:
+            self.driver.switch_to.window(handles[0])
+            self.list_window = handles[0]
+
+    def _read_target_site_status(self, target: dict | None) -> tuple[str, str]:
+        from selenium.webdriver.common.by import By
+
+        self._open_our_course_page()
+        table = self.driver.find_element(By.CLASS_NAME, 'el-table__body-wrapper')
+        for tr in table.find_elements(By.TAG_NAME, 'tr'):
+            row = self._read_course_row(tr)
+            if not row:
+                continue
+            if self._row_matches_target(row['name'], target):
+                return row['process'], row['status']
+        return '', ''
+
+    def _take_exam(self, link, course_name: str, target: dict | None):
+        self._exam_in_progress = True
+        exam_window_opened = False
+        try:
+            before = set(self.driver.window_handles)
+            self._click_element(link)
+            exam_window_opened = self._switch_to_new_window(before)
+            if not exam_window_opened:
+                self._log_info('点击考试后仍在当前页 url=%s', self.driver.current_url)
+            else:
+                self._log_info('已切换到考试页 url=%s title=%s', self.driver.current_url, self.driver.title)
+            time.sleep(2)
+            self._log_exam_page_snapshot('进入考试页后')
+
+            answered = 0
+            for index in range(1, EXAM_MAX_QUESTIONS + 1):
+                question = self._extract_current_exam_question(index)
+                self._log_info(
+                    '考试作答 index=%s type=%s text=%s',
+                    index, question['type'], (question.get('text') or '')[:80],
+                )
+                self._answer_current_exam_question(question, course_name)
+                answered += 1
+                if self._goto_next_exam_question():
+                    continue
+                self._submit_exam()
+                break
+            else:
+                raise RuntimeError(f'考试题目超过上限 {EXAM_MAX_QUESTIONS}')
+
+            self._log_info('考试已交卷 course=%s answered=%s', course_name, answered)
+            self._close_exam_window()
+            process = status = ''
+            for _ in range(8):
+                process, status = self._read_target_site_status(target)
+                self._log_info(
+                    '交卷后课表状态 course=%s process=%s status=%s',
+                    course_name, process, status,
+                )
+                if decide_target_action(need_exam=True, process=process, status=status) == 'done':
+                    break
+                time.sleep(2)
+            if decide_target_action(
+                need_exam=True, process=process, status=status
+            ) == 'done':
+                self._mark_target_done(
+                    (target or {}).get('targetId', ''),
+                    (target or {}).get('name', '') or course_name,
+                )
+                self.current_target_id = ''
+                self.current_target_name = ''
+                self.current_need_exam = False
+                if self._get_course_configs() and self._get_current_target() is None:
+                    self._mark_course_complete()
+                    return
+                self._spawn_open_home()
+                return
+            self._record_exam_failure(target, f'交卷后仍为 {status or "未知状态"}')
+        except Exception as exc:
+            self._log_exception('考试流程失败 course=%s', course_name)
+            try:
+                self._close_exam_window()
+            except Exception:
+                pass
+            if isinstance(exc, RuntimeError) and '失败次数过多' in str(exc):
+                raise
+            self._record_exam_failure(target, str(exc))
+        finally:
+            self._exam_in_progress = False
+            self._last_list_refresh = time.time()

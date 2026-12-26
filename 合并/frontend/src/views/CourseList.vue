@@ -79,6 +79,11 @@
         <a-form-item label="课程ID">
           <a-input v-model:value="form.class_id" placeholder="请输入课程ID" />
         </a-form-item>
+        <a-form-item label="专题测验 AI 配置">
+          <a-select v-model:value="form.ai_profile_id" allow-clear placeholder="不启用">
+            <a-select-option v-for="item in aiProfiles" :key="item.id" :value="item.id">{{ item.name }}（{{ item.model }}）</a-select-option>
+          </a-select>
+        </a-form-item>
         <a-form-item label="价格">
           <a-input-number
             v-model:value="form.price"
@@ -102,7 +107,7 @@
         <a-form-item
           label="特定课表 (JSON)"
           :validate-status="coursesJsonError ? 'error' : coursesJsonValid ? 'success' : ''"
-          :help="coursesJsonError || '须为合法 JSON 对象或数组，留空表示无课表'"
+          :help="coursesJsonError || '须为合法 JSON 对象或数组，留空表示无课表。四川公需可在目标课中加 needExam：true 表示学完后考试，缺省为不考试。'"
         >
           <div class="json-editor-toolbar">
             <a-space>
@@ -115,7 +120,7 @@
             v-model:value="form.coursesText"
             :rows="8"
             class="json-textarea"
-            placeholder='例如: ["课程1", "课程2"] 或 {"chapter1": ["视频1"]}'
+            placeholder='例如: [{"targetId":"xxx","name":"课程1","status":"0","needExam":false}]'
             @blur="handleValidateCoursesJson"
             @input="handleCoursesJsonInput"
           />
@@ -140,7 +145,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { courseApi, websiteApi } from '../api'
+import { aiProfileApi, courseApi, websiteApi } from '../api'
 import {
   formatJsonDisplay,
   formatJsonPreview,
@@ -156,6 +161,7 @@ const columns = [
   { title: '价格', key: 'price', width: 90 },
   { title: '学时', key: 'credit_hours', width: 90 },
   { title: '特定课表', dataIndex: 'courses', key: 'courses', width: 220 },
+  { title: 'AI 测验配置', dataIndex: 'ai_profile_name', key: 'ai_profile_name', width: 160 },
   { title: '备注', dataIndex: 'remark', key: 'remark' },
   { title: '创建时间', dataIndex: 'create_time', key: 'create_time', width: 180 },
   { title: '操作', key: 'action', width: 150 },
@@ -168,6 +174,7 @@ const keyword = ref('')
 const modalVisible = ref(false)
 const editingId = ref(null)
 const websiteOptions = ref([])
+const aiProfiles = ref([])
 const coursesJsonError = ref('')
 const coursesJsonValid = ref(false)
 const jsonViewVisible = ref(false)
@@ -176,6 +183,7 @@ const form = reactive({
   name: '',
   class_id: '',
   website_code: undefined,
+  ai_profile_id: undefined,
   coursesText: '',
   price: undefined,
   credit_hours: undefined,
@@ -254,6 +262,11 @@ const fetchWebsites = async () => {
   websiteOptions.value = (res.data.list || []).filter((item) => item.code)
 }
 
+const fetchAiProfiles = async () => {
+  const res = await aiProfileApi.list()
+  aiProfiles.value = res.data.list || []
+}
+
 let listAbortController = null
 let listRequestSeq = 0
 
@@ -307,6 +320,7 @@ const handleTableChange = (pag) => {
 const openModal = (record = null) => {
   editingId.value = record?.id || null
   form.website_code = record?.website_code || undefined
+  form.ai_profile_id = record?.ai_profile_id || undefined
   form.name = record?.name || ''
   form.class_id = record?.class_id || ''
   form.price = record?.price != null && record?.price !== '' ? Number(record.price) : undefined
@@ -353,6 +367,7 @@ const handleSubmit = async () => {
       name: form.name,
       class_id: form.class_id,
       website_code: form.website_code || null,
+      ai_profile_id: form.ai_profile_id || null,
       courses,
       price: form.price ?? '',
       credit_hours: form.credit_hours ?? '',
@@ -380,6 +395,7 @@ const handleDelete = async (id) => {
 
 onMounted(() => {
   fetchWebsites()
+  fetchAiProfiles()
   fetchList()
 })
 </script>

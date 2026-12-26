@@ -36,6 +36,8 @@ export function useTaskManager() {
     is_charged: '0',
     price: undefined,
     schedule_type: 'manual',
+    quiz_analysis_enabled: false,
+    status: '1',
     remark: '',
   })
 
@@ -191,6 +193,8 @@ export function useTaskManager() {
     form.is_charged = '0'
     form.price = undefined
     form.schedule_type = 'manual'
+    form.quiz_analysis_enabled = false
+    form.status = '1'
     form.remark = ''
     courseOptions.value = []
     clearUserSuggest()
@@ -209,6 +213,8 @@ export function useTaskManager() {
       form.is_charged = record.is_charged || '0'
       form.price = record.price != null && record.price !== '' ? Number(record.price) : undefined
       form.schedule_type = record.schedule_type || 'manual'
+      form.quiz_analysis_enabled = record.quiz_analysis_enabled === '1'
+      form.status = record.status === '2' ? '2' : '1'
       form.remark = record.remark || ''
       if (form.website_id) {
         await fetchCoursesByWebsite(form.website_id, record.course_id || undefined, { syncPrice: false })
@@ -252,9 +258,11 @@ export function useTaskManager() {
         is_charged: form.is_charged,
         price: form.price ?? '',
         schedule_type: form.schedule_type || 'manual',
+        quiz_analysis_enabled: form.quiz_analysis_enabled ? '1' : '0',
         remark: form.remark,
       }
       if (editingId.value) {
+        payload.status = form.status === '2' ? '2' : '1'
         await taskApi.update(editingId.value, payload)
         message.success('更新成功')
       } else {

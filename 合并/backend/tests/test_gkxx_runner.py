@@ -7,7 +7,12 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from services.runners.gkxx_runner import geetest_banned, parse_course_id, pending_videos
+from services.runners.gkxx_runner import (
+    geetest_banned,
+    parse_course_id,
+    pending_quizzes,
+    pending_videos,
+)
 from services.task_runner import _runner_registry
 
 import services.runners  # noqa: F401
@@ -43,6 +48,20 @@ class GkxxCourseIdParseTest(unittest.TestCase):
     def test_geetest_ban_is_environment_block(self):
         self.assertTrue(geetest_banned('极验封禁\n请点击重试\nError code: 60500'))
         self.assertFalse(geetest_banned('请输入登录密码'))
+
+
+class GkxxPendingQuizzesTest(unittest.TestCase):
+    def test_deduplicates_and_keeps_completed_for_collection(self):
+        items = [
+            {'id': '10', 'title': '专题一', 'complete': True},
+            {'id': '10', 'title': '重复', 'complete': False},
+            {'id': '11', 'title': '专题二', 'complete': False},
+            {'id': '', 'title': '无编号'},
+        ]
+        self.assertEqual(pending_quizzes(items), [
+            {'id': '10', 'title': '专题一', 'complete': True},
+            {'id': '11', 'title': '专题二', 'complete': False},
+        ])
 
 
 class GkxxPendingVideosTest(unittest.TestCase):

@@ -27,6 +27,13 @@ class Config:
     SECRET_KEY = os.getenv('SECRET_KEY', 'dev-secret-key')
     SQLALCHEMY_DATABASE_URI = _build_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+
+    # AI 测验分析独立配置：默认关闭，避免未配置密钥时影响其他网站任务。
+    AI_QUIZ_ENABLED = os.getenv('AI_QUIZ_ENABLED', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+    AI_QUIZ_MODEL = os.getenv('AI_QUIZ_MODEL', 'claude-opus-5-5')
+    AI_QUIZ_MAX_TOKENS = int(os.getenv('AI_QUIZ_MAX_TOKENS', '16000'))
+    AI_QUIZ_AUTO_SUBMIT = os.getenv('AI_QUIZ_AUTO_SUBMIT', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
     SQLALCHEMY_ENGINE_OPTIONS = {
         # 早于 MySQL wait_timeout 回收连接，避免空闲后拿到失效连接
         'pool_recycle': int(os.getenv('DB_POOL_RECYCLE', '280')),

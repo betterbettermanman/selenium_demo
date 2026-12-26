@@ -160,3 +160,20 @@
 - 极验：不自动破解；可见浏览器等待人工最多 3 分钟，无头模式直接失败。
 - 编码：`GKXX`；名称：国家开放大学。
 - 测试账号只在联调时使用，不写入仓库。
+
+## 后续扩展：专题测验与 AI 分析
+
+在视频学习流程之外，GKXX 任务可显式开启专题测验分析：
+
+1. 课程绑定可复用的 AI 配置档案，任务勾选「AI 分析专题测验」后，登录课程页扫描所有测验活动。
+2. 测验题目和选项先保存到任务的 `quiz_analysis` JSON，再通过配置的 Anthropic 或 OpenAI/OpenAI-compatible provider 分析答案；两种 provider 均使用各自官方 Python SDK。
+3. 默认只保存答案建议和简短解释，不自动交卷；只有服务端设置 `AI_QUIZ_AUTO_SUBMIT=1` 才会回填并提交。
+4. API 密钥只从 AI 配置指定的环境变量读取，数据库和前端不保存密钥明文。AI 配置可被多门课程复用。
+5. 测验分析结果通过 `GET /api/tasks/{id}/quiz-analysis` 查看；分析失败不会把任务误标为完成。
+
+AI 配置示例（写入 `backend/.env`，不要提交真实密钥）：
+
+```dotenv
+ANTHROPIC_API_KEY=...
+AI_QUIZ_AUTO_SUBMIT=0
+```

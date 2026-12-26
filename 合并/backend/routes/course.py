@@ -1,6 +1,7 @@
 from flask import Blueprint, request
 
 from models import db
+from models.ai_profile import AiProfile
 from models.course import Course
 from models.website import Website
 from utils.json_validate import validate_json_object_or_array
@@ -13,6 +14,9 @@ def _compose_course_dict(item, website=None):
     course_dict = item.to_dict()
     course_dict['website_name'] = website.name if website else ''
     course_dict['website_id'] = website.id if website else None
+    profile = db.session.get(AiProfile, item.ai_profile_id) if item.ai_profile_id else None
+    course_dict['ai_profile_id'] = item.ai_profile_id
+    course_dict['ai_profile_name'] = profile.name if profile else ''
     return course_dict
 
 
@@ -138,11 +142,15 @@ def create_course():
     credit_hours = _parse_credit_hours(data.get('credit_hours'))
     if credit_hours is False:
         return {'code': 400, 'message': '学时须为非负数'}, 400
+    ai_profile_id = data.get('ai_profile_id') or None
+    if ai_profile_id and not db.session.get(AiProfile, ai_profile_id):
+        return {'code': 400, 'message': 'AI 配置不存在'}, 400
     item = Course(
         name=data.get('name', ''),
         class_id=data.get('class_id'),
         website_code=data.get('website_code'),
         courses=data.get('courses'),
+        ai_profile_id=ai_profile_id,
         price=price,
         credit_hours=credit_hours,
         remark=data.get('remark'),
@@ -171,6 +179,11 @@ def update_course(item_id):
         item.website_code = data['website_code']
     if 'courses' in data:
         item.courses = data['courses']
+    if 'ai_profile_id' in data:
+        ai_profile_id = data.get('ai_profile_id') or None
+        if ai_profile_id and not db.session.get(AiProfile, ai_profile_id):
+            return {'code': 400, 'message': 'AI 配置不存在'}, 400
+        item.ai_profile_id = ai_profile_id
     if 'price' in data:
         price = _parse_price(data.get('price'))
         if price is False:
