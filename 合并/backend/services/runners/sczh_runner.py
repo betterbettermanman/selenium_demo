@@ -3,7 +3,8 @@
 
 网站编码：SCZH
 站点：https://basic.sc.smartedu.cn/
-登录：ThirdPortalService otherlogin（账号密码）
+登录：ThirdPortal 新首页账密登录。otherlogin 入口会带上教师研修单点上下文，
+登录成功后跳到研修站并写入 Cookie Teaching_Autonomic_Learning_Token。
 参考：selenium_demo/四川智慧教育平台2/main.py
 
 两步流程：
@@ -132,43 +133,154 @@ class SczhTaskRunner(SeleniumTaskRunner):
     def _is_logged_in(self) -> bool:
         return bool(self.get_cookies_values(TOKEN_COOKIE))
 
+    def _wait_displayed(self, locator, timeout=15, text=None):
+        """登录页有多套隐藏表单，只取当前可见元素。"""
+        from selenium.webdriver.support.wait import WebDriverWait
+
+        by, selector = locator
+
+        def _find(driver):
+            for element in driver.find_elements(by, selector):
+                try:
+                    if not element.is_displayed() or not element.is_enabled():
+                        continue
+                except Exception:
+                    continue
+                if text is not None and text not in (element.text or ''):
+                    continue
+                return element
+            return False
+
+        return WebDriverWait(self.driver, timeout).until(_find)
+
+    def _fill_vue_input(self, element, value: str):
+        """写入输入框并触发 input，让 Vue v-model 同步账号密码。"""
+        self.driver.execute_script(
+            """
+            const el = arguments[0];
+            const value = arguments[1];
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(el, value);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            """,
+            element,
+            value,
+        )
+
+    def _visible_login_error(self) -> str:
+        from selenium.webdriver.common.by import By
+
+        texts = []
+        try:
+            elements = self.driver.find_elements(By.CSS_SELECTOR, '.el-message--error')
+        except Exception:
+            return ''
+        for element in elements:
+            try:
+                text = (element.text or '').strip()
+                if element.is_displayed() and text:
+                    texts.append(text)
+            except Exception:
+                continue
+        return ' '.join(texts)
+
+    def _sms_verify_required(self) -> bool:
+        from selenium.webdriver.common.by import By
+
+        try:
+            tabs = self.driver.find_elements(By.CSS_SELECTOR, '.login-tab.active')
+        except Exception:
+            return False
+        for tab in tabs:
+            try:
+                if tab.is_displayed() and '短信' in (tab.text or ''):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _click_login_prompt(self) -> bool:
+        """登录成功后的实名提示：点「直接登录」；兼容旧文案「取消」。"""
+        from selenium.webdriver.common.by import By
+
+        xpath = (
+            "//div[contains(@class,'el-dialog__wrapper') and not(contains(@style,'display: none'))]"
+            "//button[contains(normalize-space(.),'直接登录')]"
+            " | //a[contains(normalize-space(.),'取消')]"
+        )
+        try:
+            buttons = self.driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            return False
+        for button in buttons:
+            try:
+                if not button.is_displayed() or not button.is_enabled():
+                    continue
+                label = (button.text or '').strip()
+                self.driver.execute_script('arguments[0].click();', button)
+                self._log_info('已点击登录提示按钮: %s', label or '直接登录')
+                return True
+            except Exception:
+                continue
+        return False
+
     def _auto_login(self):
         from selenium.common import ElementNotInteractableException, TimeoutException
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support import expected_conditions as EC
-        from selenium.webdriver.support.wait import WebDriverWait
 
         self._log_info('打开登录页')
         self._driver_get(SCZH_LOGIN_URL, label='登录页')
-        time.sleep(2)
 
         try:
-            username_input = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.ID, 'loginName'))
-            )
-            username_input.clear()
-            username_input.send_keys(self.task.username)
+            pwd_tab = self._wait_displayed((By.CSS_SELECTOR, '.login-tab'), text='账密登录')
+            if 'active' not in (pwd_tab.get_attribute('class') or ''):
+                self.driver.execute_script('arguments[0].click();', pwd_tab)
 
-            password_input = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.ID, 'password'))
+            username_input = self._wait_displayed(
+                (By.CSS_SELECTOR, 'input[placeholder="请输入账号/手机号"]')
             )
-            password_input.clear()
-            password_input.send_keys(self.task.password)
-
-            login_button = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.CLASS_NAME, 'submit-btn'))
+            password_input = self._wait_displayed(
+                (By.CSS_SELECTOR, 'input[placeholder="请输入密码"]')
             )
-            login_button.click()
-            time.sleep(2)
+            self._fill_vue_input(username_input, self.task.username)
+            self._fill_vue_input(password_input, self.task.password)
 
+            login_button = self._wait_displayed((By.CSS_SELECTOR, '.submit-btn'), text='登录')
+            self.driver.execute_script('arguments[0].click();', login_button)
+            self._log_info('已提交账号密码 user=%s', self.task.username)
+
+            # 提交后要盯短时错误提示和跳转结果。浏览器默认隐式等待会把
+            # 「找不到元素」拖到 10 秒，错误提示一闪而过，成功 cookie 也会漏检。
+            self.driver.implicitly_wait(0)
             try:
-                cancel_button = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//a[contains(text(), '取消')]"))
-                )
-                cancel_button.click()
-                self._log_info('已点击取消弹层')
-            except TimeoutException:
-                self._log_info('未出现取消按钮，跳过')
+                deadline = time.time() + 20
+                prompt_clicked = False
+                while time.time() < deadline:
+                    if self._is_logged_in():
+                        self._log_info('登录成功，已拿到研修 token')
+                        return
+                    error_message = self._visible_login_error()
+                    if error_message:
+                        raise RuntimeError(f'登录失败: {error_message}')
+                    if self._sms_verify_required():
+                        raise RuntimeError('登录后要求短信验证，当前无法自动完成')
+                    if not prompt_clicked:
+                        prompt_clicked = self._click_login_prompt()
+                    time.sleep(0.5)
+                if self._is_logged_in():
+                    self._log_info('登录成功，已拿到研修 token')
+                    return
+            finally:
+                try:
+                    self.driver.implicitly_wait(10)
+                except Exception:
+                    pass
+
+            self._log_warning(
+                '登录提交后未检测到研修 token url=%s',
+                getattr(self.driver, 'current_url', ''),
+            )
         except (TimeoutException, ElementNotInteractableException):
             self._log_exception('自动登录失败')
             raise

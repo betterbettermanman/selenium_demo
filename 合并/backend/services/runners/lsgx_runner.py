@@ -87,6 +87,7 @@ class LsgxTaskRunner(SeleniumTaskRunner):
         super().__init__(task, website)
         self.course_id = LSGX_DEFAULT_COURSE_ID
         self.current_course_url = lsgx_study_url(self.course_id)
+        self._seen_finished = None
 
     def run_main(self):
         self._log_info(
@@ -189,23 +190,70 @@ class LsgxTaskRunner(SeleniumTaskRunner):
             self._log_warning('打开网站失败')
             raise
 
-        if self._is_logged_in():
-            self._log_info('已登录，跳过自动登录 user=%s', self.task.username)
+        if self._login_check_can_continue():
             return
 
         self._log_info('未登录，开始自动登录 user=%s', self.task.username)
         for idx in range(max_rounds):
             if self._stopped or not self.is_running:
                 return
-            if self._is_logged_in():
-                self._log_info('已登录 user=%s', self.task.username)
+            if self._login_check_can_continue():
                 return
             self._log_info('第 %s 次尝试登录 user=%s', idx + 1, self.task.username)
             self._auto_login()
             time.sleep(2)
 
-        if not self._is_logged_in():
+        if not self._login_check_can_continue():
             raise RuntimeError('登录失败，请检查账号密码或验证码')
+
+    def _login_check_can_continue(self) -> bool:
+        """已经打开过登录页：登录框还在就是过期；被送离登录框说明没过期。"""
+        if self._is_logged_in():
+            self._log_info('登录未过期，跳过自动登录 user=%s', self.task.username)
+            return True
+        if not self._on_login_form():
+            self._log_info(
+                '登录未过期，回到播放页 user=%s url=%s',
+                self.task.username, self._current_url(),
+            )
+            return True
+        return False
+
+    def _confirm_login_in_browser(self, via_home: bool = True):
+        """浏览器里真正打开首页，再打开登录页。首页看不出是否过期。"""
+        if via_home:
+            self._log_info('打开首页检查登录 %s', LSGX_HOME_URL)
+            self._driver_get(LSGX_HOME_URL)
+            time.sleep(2)
+        if not self._on_login_form():
+            self._log_info('首页看不出登录是否过期，打开登录页确认 %s', LSGX_LOGIN_URL)
+            self._driver_get(LSGX_LOGIN_URL)
+            time.sleep(2)
+        if self._on_login_form():
+            self._log_warning('登录已过期，重新登录后继续播放')
+            self._login()
+        else:
+            self._log_info('登录未过期，回到学习页继续播放 url=%s', self._current_url())
+
+    def _resume_after_lesson(self):
+        """一节播完后先去首页确认登录，再回学习页接着播。"""
+        try:
+            self._pause_video()
+        except Exception:
+            pass
+        self._confirm_login_in_browser(via_home=True)
+        url = lsgx_study_url(self.course_id)
+        self.current_course_url = url
+        self._log_info('打开学习页: %s', url)
+        self._driver_get(url)
+        time.sleep(2)
+        if self._on_login_form() or self._on_site_home():
+            self._confirm_login_in_browser(via_home=False)
+            self._driver_get(url)
+            time.sleep(2)
+        self._click_first_unfinished()
+        done, _total = self._log_lesson_progress()
+        self._seen_finished = done
 
     def _auto_login(self):
         from selenium.common import ElementNotInteractableException, TimeoutException
@@ -447,18 +495,7 @@ class LsgxTaskRunner(SeleniumTaskRunner):
         if self.is_complete:
             return
 
-        url = lsgx_study_url(self.course_id)
-        self.current_course_url = url
-        self._log_info('打开学习页: %s', url)
-        self._driver_get(url)
-        time.sleep(2)
-
-        if not self._is_logged_in():
-            self._log_warning('学习页未登录，重新登录')
-            self._login()
-            self._driver_get(url)
-            time.sleep(2)
-
+        self._ensure_on_study_page()
         if self._catalog_ready():
             self._log_lesson_progress()
             return
@@ -469,6 +506,58 @@ class LsgxTaskRunner(SeleniumTaskRunner):
                 f'未进入学习页 course_id={self.course_id} url={self.driver.current_url}'
             )
         self._log_lesson_progress()
+
+    def _current_url(self) -> str:
+        try:
+            return (self.driver.current_url or '').strip()
+        except Exception:
+            return ''
+
+    def _on_site_home(self) -> bool:
+        """网站首页本身看不出登录是否过期，要另查登录页。"""
+        url = self._current_url().split('#', 1)[0].split('?', 1)[0].rstrip('/').lower()
+        if not url:
+            return False
+        home = LSGX_ORIGIN.rstrip('/').lower()
+        return url == home or url.endswith('/index.aspx') or url.endswith('/default.aspx')
+
+    def _on_login_form(self) -> bool:
+        try:
+            return bool(self.driver.execute_script(
+                """
+                return /login\\.aspx/i.test(location.href || '')
+                    && !!document.getElementById('uname');
+                """
+            ))
+        except Exception:
+            return False
+
+    def _ensure_on_study_page(self):
+        """离开学习页时先判断登录是否过期：过期就登录，否则回播放页继续。"""
+        url = lsgx_study_url(self.course_id)
+        self.current_course_url = url
+        if self._catalog_ready() and 'study.aspx' in self._current_url().lower():
+            return
+
+        if self._on_site_home() or self._on_login_form():
+            self._log_info('当前离开了学习页，打开页面检查登录 url=%s', self._current_url())
+            self._confirm_login_in_browser(via_home=self._on_site_home())
+
+        if not self._catalog_ready() or 'study.aspx' not in self._current_url().lower():
+            self._log_info('打开学习页: %s', url)
+            self._driver_get(url)
+            time.sleep(2)
+
+        if self._on_login_form():
+            self._log_warning('学习页跳到登录表单，重新登录')
+            self._login()
+            self._driver_get(url)
+            time.sleep(2)
+        elif self._on_site_home():
+            self._log_info('打开学习页后仍停在首页，再打开登录页确认')
+            self._confirm_login_in_browser(via_home=True)
+            self._driver_get(url)
+            time.sleep(2)
 
     def _catalog_ready(self) -> bool:
         try:
@@ -728,7 +817,29 @@ class LsgxTaskRunner(SeleniumTaskRunner):
         self._log_info('开始监听播放进度 user=%s interval=%ss', self.task.username, sleep_time)
 
         while not self.is_complete and self.is_running and not self._stopped:
-            if self._course_finished_dialog() or self._all_lessons_finished():
+            if self._on_site_home() or self._on_login_form() or not self._catalog_ready():
+                self._ensure_on_study_page()
+                self._click_first_unfinished()
+                time.sleep(5)
+                continue
+
+            done, total = self._log_lesson_progress()
+            if (
+                self._seen_finished is not None
+                and total
+                and done > self._seen_finished
+            ):
+                self._log_info(
+                    '完成节数 %s → %s，打开首页检查登录后再继续',
+                    self._seen_finished, done,
+                )
+                self._resume_after_lesson()
+                time.sleep(5)
+                continue
+            if self._seen_finished is None:
+                self._seen_finished = done
+
+            if self._course_finished_dialog() or (total > 0 and done == total):
                 self._pause_video()
                 self._log_info('课程已全部学完')
                 self._mark_course_complete()
@@ -779,9 +890,8 @@ class LsgxTaskRunner(SeleniumTaskRunner):
                 self._log_info('播放进度: %.1f%%', progress)
 
                 if info['ended']:
-                    self._log_info('当前视频已播完，查找下一节')
-                    if not self._click_after_ended():
-                        self._open_study_page()
+                    self._log_info('当前视频已播完，打开首页检查登录')
+                    self._resume_after_lesson()
                     time.sleep(5)
                 elif info['paused'] or info['currentTime'] == 0:
                     reason = '暂停' if info['paused'] and info['currentTime'] > 0 else '未开始'
@@ -794,7 +904,12 @@ class LsgxTaskRunner(SeleniumTaskRunner):
             except Exception as exc:
                 self._log_warning('处理播放状态失败: %s', self._short_exc(exc))
 
-            time.sleep(sleep_time)
+            for _ in range(max(1, sleep_time // 5)):
+                if self._stopped or not self.is_running or self.is_complete:
+                    break
+                if self._on_site_home() or self._on_login_form():
+                    break
+                time.sleep(5)
 
         self._log_info('播放监控结束 user=%s', self.task.username)
 

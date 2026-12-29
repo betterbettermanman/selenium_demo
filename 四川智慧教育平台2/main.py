@@ -78,6 +78,7 @@ def read_json_config(config_path):
 
 config_path = "config.json"
 play_result_data = read_json_config(config_path)
+config_lock = threading.Lock()
 
 
 def select_data():
@@ -87,17 +88,19 @@ def select_data():
         return
     # 打印表头
     print(
-        f" {'名称':<15} {'用户名':<10} {'密码':<15} {'是否头部':<8}  {'进度':<8}")
+        f" {'名称':<15} {'用户名':<10} {'密码':<15} {'是否头部':<8}  {'可用':<8} {'进度':<8}")
     print("-" * 80)
 
     # 打印每条记录
     for row in play_result_data:
         # 处理datetime对象的格式化
+        available_text = "可用" if row.get("available", True) is not False else "不可用"
         print(
             f"{row['name']:<15} "
             f"{row['username']:<10} "
             f"{row['password']:<15} "
             f"{row['is_head']:<8} "
+            f"{available_text:<8} "
             f"{row['requiredPeriod']:<8} "
         )
 
@@ -125,27 +128,30 @@ def insert_data(name, username, password, is_head, start_index):
         json.dump(play_result_data, f, ensure_ascii=False, indent=2)  # indent=2 保持格式化
 
 
-def update_data(username, status=None, requiredPeriod=None, electivePeriod=None):
-    for data in play_result_data:
-        if data['username'] == username:
-            if status:
-                data['status'] = status
-            if requiredPeriod:
-                data['requiredPeriod'] = requiredPeriod
-            if electivePeriod:
-                data['electivePeriod'] = electivePeriod
-            data["updated_at"] = time.strftime('%Y-%m-%d %H:%M:%S')
-    #  写回文件（保持缩进和中文显示）
-    with open(config_path, 'w', encoding='utf-8') as f:
-        json.dump(play_result_data, f, ensure_ascii=False, indent=2)  # indent=2 保持格式化
+def update_data(username, status=None, requiredPeriod=None, electivePeriod=None, available=None):
+    with config_lock:
+        for data in play_result_data:
+            if data['username'] == username:
+                if status:
+                    data['status'] = status
+                if requiredPeriod:
+                    data['requiredPeriod'] = requiredPeriod
+                if electivePeriod:
+                    data['electivePeriod'] = electivePeriod
+                if available is not None:
+                    data['available'] = available
+                data["updated_at"] = time.strftime('%Y-%m-%d %H:%M:%S')
+        #  写回文件（保持缩进和中文显示）
+        with open(config_path, 'w', encoding='utf-8') as f:
+            json.dump(play_result_data, f, ensure_ascii=False, indent=2)  # indent=2 保持格式化
     logger.info(f"{username}数据更新成功")
 
 
 # 添加容器，一次最多运行15个，然后动态检测，是否运行完成，运行完成，重新添加进去
 task_contain = []
-max_task_num = 5
+max_task_num = 15
 # todo 需要动态修改的
-target_num = 13
+target_num = 16
 
 
 def continue_task():
@@ -155,6 +161,10 @@ def continue_task():
             break
             # 判断当前容器是否包含当前任务
         if row['username'] in task_contain:
+            continue
+        # available 缺省视为可用；密码错误后会写成 false
+        if row.get("available", True) is False:
+            logger.info(f"{row['username']}已标记为不可用，跳过")
             continue
         # 判断是否执行完成
         if int(row['requiredPeriod']) < target_num:
@@ -355,6 +365,8 @@ class TeacherTrainingChecker:
         self.is_must = False
         # 是否完成全部视频
         self.is_complete = False
+        # 密码错误后不再重试
+        self.account_disabled = False
         # 不看的视频id
         self.no_play_videos = no_play_videos
 
@@ -978,7 +990,7 @@ class TeacherTrainingChecker:
         logger.info(f"{self.user_data_dir}浏览器文件夹初始化成功")
 
     def is_login(self):
-        while True:
+        while not self.account_disabled:
             time.sleep(10)
             # time.sleep(3)
             # 检查登录状态
@@ -989,10 +1001,11 @@ class TeacherTrainingChecker:
                 # orgName = self.get_session_storage_value("orgName")
                 self.headers['x-token'] = jwtToken
                 logger.info(f"已登录:{self.username}")
-                return
+                return True
             else:
                 logger.warning(f"{self.user_data_dir}未登录，请登录")
             self.auto_login()
+        return False
 
     def get_element_in_iframe(self, iframe_locator, element_locator):
         """
@@ -1063,41 +1076,118 @@ class TeacherTrainingChecker:
             self.driver.switch_to.default_content()
             logger.info("已切换回主文档")
 
+    def _wait_displayed(self, locator, timeout=15, text=None):
+        """等待页面上实际可见的元素。登录页有多套隐藏表单，不能只按 id 取第一个。"""
+        by, selector = locator
+
+        def _find(driver):
+            for element in driver.find_elements(by, selector):
+                if not element.is_displayed() or not element.is_enabled():
+                    continue
+                if text is not None and text not in (element.text or ""):
+                    continue
+                return element
+            return False
+
+        return WebDriverWait(self.driver, timeout).until(_find)
+
+    def _fill_input(self, element, value):
+        """写入输入框并触发 input 事件，让页面上的账号密码数据同步更新。"""
+        self.driver.execute_script(
+            """
+            const el = arguments[0];
+            const value = arguments[1];
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(el, value);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            """,
+            element,
+            value,
+        )
+
+    def _password_error_message(self):
+        """读取登录失败提示。密码错误的提示只停留几秒，需要提交后马上看。"""
+        texts = []
+        for element in self.driver.find_elements(By.CSS_SELECTOR, ".el-message--error"):
+            text = (element.text or "").strip()
+            if element.is_displayed() and text:
+                texts.append(text)
+        message = " ".join(texts)
+        if any(keyword in message for keyword in ("密码错误", "密码不正确", "密码有误")):
+            return message
+        return ""
+
+    def _click_login_prompt(self):
+        buttons = self.driver.find_elements(
+            By.XPATH,
+            "//div[contains(@class,'el-dialog__wrapper') and not(contains(@style,'display: none'))]"
+            "//button[contains(normalize-space(.),'直接登录')]"
+            " | //a[contains(normalize-space(.),'取消')]"
+        )
+        for button in buttons:
+            if not button.is_displayed() or not button.is_enabled():
+                continue
+            label = button.text.strip()
+            self.driver.execute_script("arguments[0].click();", button)
+            logger.info(f"{self.user_data_dir}已点击提示按钮: {label}")
+            return True
+        return False
+
+    def mark_account_unavailable(self, message):
+        self.account_disabled = True
+        self.is_complete = True
+        self.is_running = False
+        update_data(self.username, available=False)
+        logger.error(f"{self.username}登录失败：{message}，已标记为不可用并跳过")
+
     def auto_login(self):
         try:
             logger.info(f"{self.user_data_dir}开始自动登录")
             self.driver.get(
                 "https://basic.sc.smartedu.cn/ThirdPortalService/user/otherlogin!login.ac?appkey=C56DA16ECBC56FBEEC908DA09E45C72C917A80118F057FA1F0B5BAE41CC9CC9DECD5BDB7133FE17C328C5D37B37CA8E7&pkey=5D79CA42E45C5273DF8532D09E1F158B15E25919CDB958940F84D5E63F5F53A1ECD5BDB7133FE17C328C5D37B37CA8E7&params=718F83A5347CBFDB7D1A9065FA090FE949D92330BB9A3351FE0715C5B8A3E86F37916C1004E835C7C7F964E3F301477F7D37F04485FA8707845DAAA23356236ED1D326CF5A5E3C263470516EE9B4A2ED")
-            time.sleep(2)
 
-            username_input = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.ID, 'loginName'))
+            pwd_tab = self._wait_displayed((By.CSS_SELECTOR, ".login-tab"), text="账密登录")
+            if "active" not in (pwd_tab.get_attribute("class") or ""):
+                pwd_tab.click()
+
+            username_input = self._wait_displayed(
+                (By.CSS_SELECTOR, 'input[placeholder="请输入账号/手机号"]')
             )
-            username_input.clear()
-            username_input.send_keys(self.username)
-
-            password_input = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.ID, 'password'))
+            password_input = self._wait_displayed(
+                (By.CSS_SELECTOR, 'input[placeholder="请输入密码"]')
             )
-            password_input.send_keys(self.password)
+            self._fill_input(username_input, self.username)
+            self._fill_input(password_input, self.password)
 
-            login_button = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.CLASS_NAME, 'submit-btn'))
-            )
-            login_button.click()
+            login_button = self._wait_displayed((By.CSS_SELECTOR, ".submit-btn"), text="登录")
+            self.driver.execute_script("arguments[0].click();", login_button)
+            logger.info(f"{self.user_data_dir}已提交账号密码")
 
-            try:
-                # 查找包含"取消"文本的a标签
-                cancel_button = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//a[contains(text(), '取消')]"))
-                )
-                cancel_button.click()
-                logger.info(f"{self.user_data_dir}成功点击取消按钮")
-            except TimeoutException:
-                logger.info(f"{self.user_data_dir}5秒内未找到取消按钮，跳过")
+            deadline = time.time() + 8
+            prompt_clicked = False
+            while time.time() < deadline and not self.account_disabled:
+                error_message = self._password_error_message()
+                if error_message:
+                    self.mark_account_unavailable(error_message)
+                    return
+                if not prompt_clicked:
+                    prompt_clicked = self._click_login_prompt()
+                time.sleep(0.4)
+            if not prompt_clicked and not self.account_disabled:
+                logger.info(f"{self.user_data_dir}未出现登录后提示按钮，跳过")
+
+            active_tabs = self.driver.find_elements(By.CSS_SELECTOR, ".login-tab.active")
+            if any("短信" in (tab.text or "") for tab in active_tabs):
+                logger.warning(f"{self.user_data_dir}登录后转入短信验证，密码登录无法继续")
 
         except TimeoutException:
-            logger.error("超时未找到登录相关输入框")
+            current_url = ""
+            try:
+                current_url = self.driver.current_url
+            except Exception:
+                pass
+            logger.error(f"超时未找到登录相关输入框，当前页面: {current_url}")
         except ElementNotInteractableException:
             logger.error("登录输入框不可交互")
         except Exception as e:
@@ -1132,14 +1222,23 @@ class TeacherTrainingChecker:
         global task_contain
         self.init_browser()
         # 判断用户是否登录
-        self.is_login()
-        self.open_home()
-        threading.Thread(target=self.check_course_success, daemon=True).start()
-        # threading.Thread(target=self.check_course_play_status, daemon=True).start()
-        while not self.is_complete:
-            time.sleep(1)
-        logger.info(f"{self.user_data_dir}视频已全部播放完成")
-        self.driver.close()
+        logged_in = self.is_login()
+        if logged_in and not self.account_disabled:
+            self.open_home()
+            threading.Thread(target=self.check_course_success, daemon=True).start()
+            # threading.Thread(target=self.check_course_play_status, daemon=True).start()
+            while not self.is_complete:
+                time.sleep(1)
+            if self.account_disabled:
+                logger.info(f"{self.username}账号不可用，结束任务")
+            else:
+                logger.info(f"{self.user_data_dir}视频已全部播放完成")
+        else:
+            logger.info(f"{self.username}账号不可用，跳过")
+        try:
+            self.driver.quit()
+        except Exception:
+            pass
         task_contain = [num for num in task_contain if num != self.username]
         # 重新触发任务，将任务加到指定数量
         continue_task()

@@ -61,6 +61,14 @@ export const websiteApi = {
   openBrowser: (id) => request.post(`/websites/${id}/open-browser`, null, { timeout: 120000 }),
 }
 
+export const aiProfileApi = {
+  list: () => request.get('/ai-profiles'),
+  create: (data) => request.post('/ai-profiles', data),
+  update: (id, data) => request.put(`/ai-profiles/${id}`, data),
+  delete: (id) => request.delete(`/ai-profiles/${id}`),
+  test: (id) => request.post(`/ai-profiles/${id}/test`, null, { timeout: 60000 }),
+}
+
 export const courseApi = {
   list: (params, config = {}) => request.get('/courses', { params, ...config }),
   create: (data) => request.post('/courses', data),
@@ -80,6 +88,7 @@ export const taskApi = {
   stop: (id) => request.post(`/tasks/${id}/stop`, null, { timeout: 15000, skipGlobalError: true }),
   openBrowser: (id) => request.post(`/tasks/${id}/open-browser`, null, { timeout: 120000 }),
   export: (params) => request.get('/tasks/export', { params, responseType: 'blob' }),
+  quizAnalysis: (id) => request.get(`/tasks/${id}/quiz-analysis`),
 }
 
 export const schedulerApi = {

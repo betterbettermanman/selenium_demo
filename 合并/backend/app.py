@@ -12,6 +12,7 @@ from routes.task import task_bp
 from routes.user_account import user_account_bp
 from routes.scheduler import scheduler_bp
 from routes.stats import stats_bp
+from routes.ai_profile import ai_profile_bp
 from utils.logging_setup import setup_logging
 from utils.perf_log import setup_perf_logging
 import services.runners  # noqa: F401  注册任务执行器
@@ -34,6 +35,7 @@ def create_app():
     app.register_blueprint(user_account_bp)
     app.register_blueprint(scheduler_bp)
     app.register_blueprint(stats_bp)
+    app.register_blueprint(ai_profile_bp)
     _register_health_route(app)
     _register_frontend_routes(app)
 
@@ -60,6 +62,49 @@ def _ensure_task_schedule_type_column():
     except Exception as exc:
         db.session.rollback()
         logging.warning('检查/添加 schedule_type 失败: %s', exc)
+
+
+def _ensure_ai_quiz_columns():
+    """兼容已有库：补充 AI 配置表及课程/任务测验字段。"""
+    try:
+        db.session.execute(text(
+            "CREATE TABLE IF NOT EXISTS `ai_profile` ("
+            "`id` INT NOT NULL AUTO_INCREMENT, `name` VARCHAR(100) NOT NULL, "
+            "`provider` VARCHAR(32) NOT NULL DEFAULT 'anthropic', "
+            "`model` VARCHAR(128) NOT NULL DEFAULT 'claude-opus-5-5', "
+            "`base_url` VARCHAR(512) NULL, `api_key_env` VARCHAR(128) NOT NULL DEFAULT 'ANTHROPIC_API_KEY', "
+            "`api_key` VARCHAR(512) NULL, "
+            "`system_prompt` TEXT NULL, `enabled` VARCHAR(8) NOT NULL DEFAULT '1', "
+            "`create_time` DATETIME NULL, `update_time` DATETIME NULL, PRIMARY KEY (`id`))"
+            " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        ))
+        columns = db.session.execute(text(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('course', 'task', 'ai_profile')"
+        )).all()
+        existing = {(row[0], row[1]) for row in columns}
+        if ('ai_profile', 'api_key') not in existing:
+            db.session.execute(text(
+                "ALTER TABLE `ai_profile` ADD COLUMN `api_key` VARCHAR(512) NULL COMMENT 'API 密钥'"
+            ))
+        if ('course', 'ai_profile_id') not in existing:
+            db.session.execute(text(
+                "ALTER TABLE `course` ADD COLUMN `ai_profile_id` INT NULL COMMENT 'AI 测验配置 ID', "
+                "ADD INDEX `idx_course_ai_profile` (`ai_profile_id`)"
+            ))
+        if ('task', 'quiz_analysis_enabled') not in existing:
+            db.session.execute(text(
+                "ALTER TABLE `task` ADD COLUMN `quiz_analysis_enabled` VARCHAR(8) NOT NULL DEFAULT '0' "
+                "COMMENT '是否分析专题测验'"
+            ))
+        if ('task', 'quiz_analysis') not in existing:
+            db.session.execute(text(
+                "ALTER TABLE `task` ADD COLUMN `quiz_analysis` JSON NULL COMMENT '专题测验及 AI 分析结果'"
+            ))
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logging.warning('检查/添加 AI 测验字段失败: %s', exc)
 
 
 def _ensure_task_create_time_index():
@@ -127,6 +172,7 @@ with app.app_context():
     try:
         db.create_all()
         _ensure_task_schedule_type_column()
+        _ensure_ai_quiz_columns()
         _ensure_task_create_time_index()
         _warmup_db()
     except Exception as exc:

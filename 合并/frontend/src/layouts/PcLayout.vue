@@ -23,6 +23,9 @@
         <a-menu-item key="/user-accounts">
           <span>用户管理</span>
         </a-menu-item>
+        <a-menu-item key="/ai-profiles">
+          <span>AI 测验配置</span>
+        </a-menu-item>
       </a-menu>
     </a-layout-sider>
     <a-layout>

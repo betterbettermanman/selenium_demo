@@ -74,6 +74,12 @@ def _compose_task_dict(
     task_dict['course_id'] = course.id if course else None
     task_dict['course_name'] = course.name if course else ''
     task_dict['enable_sms_code'] = website.enable_sms_code if website else '0'
+    task_dict['ai_profile_id'] = course.ai_profile_id if course else None
+    task_dict['ai_profile_name'] = ''
+    if course and course.ai_profile_id:
+        from models.ai_profile import AiProfile
+        profile = db.session.get(AiProfile, course.ai_profile_id)
+        task_dict['ai_profile_name'] = profile.name if profile else ''
     if include_runtime:
         task_dict['is_running'] = is_task_running(task.id)
         runner = get_runner(task.id)
@@ -283,6 +289,9 @@ def create_task():
     if error:
         return error
     website, course = result
+    quiz_enabled = str(data.get('quiz_analysis_enabled', '0')).lower() in ('1', 'true', 'yes', 'on')
+    if quiz_enabled and not course.ai_profile_id:
+        return {'code': 400, 'message': '请先为课程绑定 AI 测验配置'}, 400
 
     schedule_type = normalize_schedule_type(data.get('schedule_type', 'manual'))
     if not schedule_type:
@@ -302,6 +311,7 @@ def create_task():
         price=price,
         status='1',
         schedule_type=schedule_type,
+        quiz_analysis_enabled='1' if str(data.get('quiz_analysis_enabled', '0')).lower() in ('1', 'true', 'yes', 'on') else '0',
     )
     db.session.add(item)
     sync_user_account_from_task(
@@ -364,19 +374,33 @@ def update_task(item_id):
             return {'code': 400, 'message': '价格须为非负整数'}, 400
         item.price = price
 
-    simple_fields = ['nick_name', 'organ_name', 'is_head', 'status', 'no_play_videos']
+    if 'quiz_analysis_enabled' in data:
+        enabled = str(data.get('quiz_analysis_enabled')).lower() in ('1', 'true', 'yes', 'on')
+        current_course = Course.query.filter_by(
+            website_code=item.website_code, class_id=item.class_id
+        ).first()
+        if enabled and (not current_course or not current_course.ai_profile_id):
+            return {'code': 400, 'message': '请先为课程绑定 AI 测验配置'}, 400
+        item.quiz_analysis_enabled = '1' if enabled else '0'
+
+    simple_fields = ['nick_name', 'organ_name', 'is_head', 'no_play_videos']
     for field in simple_fields:
         if field in data:
             setattr(item, field, data[field])
+
+    if 'status' in data:
+        status = str(data.get('status') or '').strip()
+        if status not in ('1', '2'):
+            return {'code': 400, 'message': '状态须为未完成或完成'}, 400
+        item.status = status
+        if status == '2':
+            item.completed_time = datetime.now()
 
     if 'schedule_type' in data:
         schedule_type = normalize_schedule_type(data.get('schedule_type'))
         if not schedule_type:
             return {'code': 400, 'message': '调度类型须为 manual / daily / monthly'}, 400
         item.schedule_type = schedule_type
-
-    if data.get('status') == '2':
-        item.completed_time = datetime.now()
 
     sync_user_account_from_task(
         website_code=item.website_code,
@@ -387,6 +411,18 @@ def update_task(item_id):
     )
     db.session.commit()
     return {'code': 200, 'data': _enrich_task_dict(item), 'message': '更新成功'}
+
+
+@task_bp.route('/<int:item_id>/quiz-analysis', methods=['GET'])
+def get_quiz_analysis(item_id):
+    item = Task.query.get(item_id)
+    if not item:
+        return {'code': 404, 'message': '任务不存在'}, 404
+    return {
+        'code': 200,
+        'data': item.quiz_analysis or {'status': 'not_started', 'items': []},
+        'message': 'success',
+    }
 
 
 @task_bp.route('/<int:item_id>/start', methods=['POST'])

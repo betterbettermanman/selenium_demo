@@ -286,11 +286,21 @@
             <a-select-option value="0">有头模式</a-select-option>
           </a-select>
         </a-form-item>
+        <a-form-item label="AI 分析专题测验">
+          <a-switch v-model:checked="form.quiz_analysis_enabled" />
+          <span class="form-tip">课程需绑定 AI 配置</span>
+        </a-form-item>
         <a-form-item label="调度方式">
           <a-select v-model:value="form.schedule_type" size="large">
             <a-select-option value="manual">手动</a-select-option>
             <a-select-option value="daily">每日（仅定时）</a-select-option>
             <a-select-option value="monthly">每月（仅定时）</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item v-if="editingId" label="状态">
+          <a-select v-model:value="form.status" size="large">
+            <a-select-option value="1">未完成</a-select-option>
+            <a-select-option value="2">完成</a-select-option>
           </a-select>
         </a-form-item>
         <a-form-item label="备注">

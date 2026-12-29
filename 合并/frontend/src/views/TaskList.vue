@@ -87,6 +87,7 @@
               <LoadingOutlined spin class="running-status__icon" />
               执行中
             </span>
+            <a-tag v-if="record.quiz_analysis_status" color="blue">测验{{ record.quiz_analysis_status === 'completed' ? '已分析' : record.quiz_analysis_status }}</a-tag>
           </a-space>
         </template>
         <template v-if="column.key === 'schedule_type'">
@@ -271,11 +272,25 @@
             </a-form-item>
           </a-col>
           <a-col :span="12">
+            <a-form-item label="AI 分析专题测验">
+              <a-switch v-model:checked="form.quiz_analysis_enabled" />
+              <span class="form-tip">需先在课程绑定 AI 配置</span>
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
             <a-form-item label="调度方式">
               <a-select v-model:value="form.schedule_type">
                 <a-select-option value="manual">手动（可点启动）</a-select-option>
                 <a-select-option value="daily">每日（仅定时）</a-select-option>
                 <a-select-option value="monthly">每月（仅定时）</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col v-if="editingId" :span="12">
+            <a-form-item label="状态">
+              <a-select v-model:value="form.status">
+                <a-select-option value="1">未完成</a-select-option>
+                <a-select-option value="2">完成</a-select-option>
               </a-select>
             </a-form-item>
           </a-col>
@@ -418,6 +433,8 @@ const form = reactive({
   is_charged: '0',
   price: undefined,
   schedule_type: 'manual',
+  quiz_analysis_enabled: false,
+  status: '1',
   remark: '',
 })
 
@@ -592,6 +609,8 @@ const resetForm = () => {
   form.is_charged = '0'
   form.price = undefined
   form.schedule_type = 'manual'
+  form.quiz_analysis_enabled = false
+  form.status = '1'
   form.remark = ''
   courseOptions.value = []
   clearUserSuggest()
@@ -610,6 +629,8 @@ const openModal = async (record = null) => {
     form.is_charged = record.is_charged || '0'
     form.price = record.price != null && record.price !== '' ? Number(record.price) : undefined
     form.schedule_type = record.schedule_type || 'manual'
+    form.quiz_analysis_enabled = record.quiz_analysis_enabled === '1'
+    form.status = record.status === '2' ? '2' : '1'
     form.remark = record.remark || ''
     if (form.website_id) {
       await fetchCoursesByWebsite(form.website_id, record.course_id || undefined, { syncPrice: false })
@@ -653,9 +674,11 @@ const handleSubmit = async () => {
       is_charged: form.is_charged,
       price: form.price ?? '',
       schedule_type: form.schedule_type || 'manual',
+      quiz_analysis_enabled: form.quiz_analysis_enabled ? '1' : '0',
       remark: form.remark,
     }
     if (editingId.value) {
+      payload.status = form.status === '2' ? '2' : '1'
       await taskApi.update(editingId.value, payload)
       message.success('更新成功')
     } else {

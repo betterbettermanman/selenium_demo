@@ -30,8 +30,10 @@ class Task(db.Model):
     create_time = db.Column(db.DateTime, default=datetime.now, comment='创建日期')
     update_time = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now, comment='更新日期')
     completed_time = db.Column(db.DateTime, nullable=True, default=None, comment='完成时间')
+    quiz_analysis_enabled = db.Column(db.String(8), nullable=False, default='0', comment='是否分析专题测验')
+    quiz_analysis = db.Column(db.JSON, nullable=True, default=None, comment='专题测验及 AI 分析结果')
 
-    def to_dict(self, include_courses=True):
+    def to_dict(self, include_courses=True, include_quiz_snapshot=False):
         data = {
             'id': self.id,
             'nick_name': self.nick_name,
@@ -53,7 +55,11 @@ class Task(db.Model):
             'completed_time': (
                 self.completed_time.strftime('%Y-%m-%d %H:%M:%S') if self.completed_time else None
             ),
+            'quiz_analysis_enabled': self.quiz_analysis_enabled or '0',
+            'quiz_analysis_status': (self.quiz_analysis or {}).get('status') if isinstance(self.quiz_analysis, dict) else None,
         }
+        if include_quiz_snapshot:
+            data['quiz_analysis'] = self.quiz_analysis
         # 列表场景可跳过 courses，避免触发 deferred 懒加载
         if include_courses:
             data['courses'] = self.courses

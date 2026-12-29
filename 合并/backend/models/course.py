@@ -11,6 +11,7 @@ class Course(db.Model):
     class_id = db.Column(db.String(100), comment='课程id')
     website_code = db.Column(db.String(256), comment='网站编码')
     courses = db.Column(db.JSON, comment='特定课表')
+    ai_profile_id = db.Column(db.Integer, nullable=True, index=True, comment='AI 测验配置 ID')
     price = db.Column(db.Integer, nullable=True, default=None, comment='价格')
     credit_hours = db.Column(db.Numeric(10, 1), nullable=True, default=None, comment='学时')
     remark = db.Column(db.String(100), comment='备注')
@@ -24,6 +25,7 @@ class Course(db.Model):
             'class_id': self.class_id,
             'website_code': self.website_code,
             'courses': self.courses,
+            'ai_profile_id': self.ai_profile_id,
             'price': int(self.price) if self.price is not None else None,
             'credit_hours': float(self.credit_hours) if self.credit_hours is not None else None,
             'remark': self.remark,
