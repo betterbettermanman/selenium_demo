@@ -311,6 +311,38 @@ class RepositoryConfigTest(unittest.TestCase):
         self.assertEqual(result, {"前端": [], "后端": []})
         find_repos.assert_called_once_with(r"D:\repos")
 
+    @mock.patch.object(新增任务.subprocess, "check_output", return_value="")
+    @mock.patch.object(新增任务, "load_env", return_value={"GIT_AUTHOR": "caizq"})
+    def test_read_commits_filters_by_configured_author(self, load_env, check_output):
+        新增任务.read_commits(r"D:\repos\demo", date(2026, 11, 3))
+
+        command = check_output.call_args.args[0]
+        self.assertIn("--author=caizq", command)
+
+    @mock.patch.object(新增任务.subprocess, "check_output", return_value="")
+    @mock.patch.object(新增任务, "load_env", return_value={})
+    def test_read_commits_falls_back_to_repo_user_name(self, load_env, check_output):
+        新增任务.read_commits(r"D:\repos\demo", date(2026, 11, 3))
+
+        self.assertEqual(
+            check_output.call_args_list[0].args[0],
+            ["git", "-C", r"D:\repos\demo", "config", "user.name"],
+        )
+        log_command = check_output.call_args_list[1].args[0]
+        self.assertFalse(any(str(arg).startswith("--author=") for arg in log_command))
+
+    def test_short_commit_ids_keeps_seven_chars_and_deduplicates(self):
+        grouped = {
+            "前端": [],
+            "后端": [
+                {"hash": "abcdef1234567890"},
+                {"hash": "abcdef1234567890"},
+                {"hash": "1234567890abcdef"},
+            ],
+        }
+
+        self.assertEqual(新增任务.short_commit_ids(grouped), "abcdef1,1234567")
+
 
 class TaskDateConfigTest(unittest.TestCase):
     def test_target_day_reads_task_date_from_env(self):

@@ -20,6 +20,7 @@ def main():
     log.info("开始整理报工说明")
     work_description = task_flow.build_work_description(grouped, task["name"])
     commit_id = task_flow.commit_ids(grouped)
+    short_commit_id = task_flow.short_commit_ids(grouped)
     output_dir = os.path.join(HERE, "output", day.isoformat())
     os.makedirs(output_dir, exist_ok=True)
     driver = create_driver()
@@ -37,6 +38,7 @@ def main():
         },
         "报工信息": work_description,
         "commitId": commit_id,
+        "commitIdShort": short_commit_id,
         "提交信息截图": screenshot,
     }
     if not (task.get("description") or "").strip():
@@ -53,7 +55,7 @@ def main():
     log.info("岗位：%s", info["岗位"])
     log.info("任务描述：\n%s", info["任务描述"])
     log.info("报工信息：\n%s", payload["报工信息"])
-    log.info("提交ID：%s", payload["commitId"])
+    log.info("提交ID：%s（短哈希 %s）", payload["commitId"], payload["commitIdShort"])
     log.info("提交截图：%s", payload["提交信息截图"])
     log.info("已写入 %s", output_path)
     log.info("已写入 %s", text_path)
@@ -70,7 +72,8 @@ def render_text(payload):
         f"任务描述：\n{info['任务描述']}\n\n"
         "报工信息\n"
         f"{payload['报工信息']}\n\n"
-        f"commitId：{payload['commitId']}\n\n"
+        f"commitId：{payload['commitId']}\n"
+        f"commitId（短）：{payload['commitIdShort']}\n\n"
         f"提交信息截图：{payload['提交信息截图']}\n"
     )
 

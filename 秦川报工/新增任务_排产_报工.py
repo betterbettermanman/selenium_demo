@@ -101,21 +101,38 @@ def side_of(repo):
     return "后端"
 
 
+def git_author(repo):
+    configured = (load_env(ENV_PATH).get("GIT_AUTHOR") or "").strip()
+    if configured:
+        return configured
+    try:
+        return subprocess.check_output(
+            ["git", "-C", repo, "config", "user.name"],
+            encoding="utf-8",
+            errors="replace",
+        ).strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
 def read_commits(repo, day):
     since = day.strftime("%Y-%m-%d 00:00:00")
     until = (day + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    author = git_author(repo)
+    command = [
+        "git",
+        "-C",
+        repo,
+        "log",
+        "--no-merges",
+        f"--since={since}",
+        f"--until={until}",
+    ]
+    if author:
+        command.append(f"--author={author}")
+    command += ["--pretty=format:---%H%x09%ci%x09%s", "--name-only"]
     output = subprocess.check_output(
-        [
-            "git",
-            "-C",
-            repo,
-            "log",
-            "--no-merges",
-            f"--since={since}",
-            f"--until={until}",
-            "--pretty=format:---%H%x09%ci%x09%s",
-            "--name-only",
-        ],
+        command,
         encoding="utf-8",
         errors="replace",
     )
@@ -146,7 +163,7 @@ def collect_commits(day):
         side = side_of(repo)
         commits = read_commits(repo, day)
         repo_name = os.path.basename(repo)
-        log.info("%s %s %s提交 %s 条", side, repo_name,day, len(commits))
+        log.info("%s %s %s提交 %s 条（作者 %s）", side, repo_name, day, len(commits), git_author(repo) or "不限")
         for commit in commits:
             commit["repo"] = repo_name
             commit["side"] = side
@@ -431,10 +448,23 @@ def commit_rows(grouped):
     return rows
 
 
+def short_hash(digest):
+    return digest.strip()[:7]
+
+
 def commit_ids(grouped):
     ids = []
     for commit in commit_rows(grouped):
         digest = commit["hash"].strip()
+        if digest not in ids:
+            ids.append(digest)
+    return ",".join(ids)
+
+
+def short_commit_ids(grouped):
+    ids = []
+    for commit in commit_rows(grouped):
+        digest = short_hash(commit["hash"])
         if digest not in ids:
             ids.append(digest)
     return ",".join(ids)
@@ -453,7 +483,8 @@ def render_commit_screenshot(driver, grouped, day, output_dir=None):
         ".meta{margin:0 0 22px;color:#57606a;font-size:14px;}",
         "h2{margin:18px 0 8px;font-size:16px;}",
         ".commit{background:#fff;border:1px solid #d0d7de;border-radius:6px;padding:10px 14px;margin:0 0 8px;}",
-        ".hash{font-family:Consolas,monospace;color:#0969da;}",
+        ".hash{font-family:Consolas,monospace;color:#0969da;font-weight:600;}",
+        ".hash-full{font-family:Consolas,monospace;color:#8c959f;font-size:12px;margin-left:10px;}",
         ".time{color:#57606a;margin-left:10px;}",
         ".subject{margin-top:4px;}",
         "</style></head><body><div class='page'>",
@@ -468,7 +499,8 @@ def render_commit_screenshot(driver, grouped, day, output_dir=None):
             current_repo = repo
         blocks.append(
             "<div class='commit'>"
-            f"<div><span class='hash'>{escape(commit['hash'])}</span>"
+            f"<div><span class='hash'>{escape(short_hash(commit['hash']))}</span>"
+            f"<span class='hash-full'>{escape(commit['hash'])}</span>"
             f"<span class='time'>{escape(commit.get('time') or '')}</span></div>"
             f"<div class='subject'>{escape(commit.get('subject') or '')}</div>"
             "</div>"
@@ -1216,11 +1248,13 @@ def main(argv=None):
         print(json.dumps({
             "date": day.isoformat(),
             "commitIds": commit_ids(grouped),
+            "shortCommitIds": short_commit_ids(grouped),
             "commits": [
                 {
                     "repo": item.get("repo"),
                     "side": item.get("side"),
                     "hash": item.get("hash"),
+                    "shortHash": short_hash(item.get("hash") or ""),
                     "time": item.get("time"),
                     "subject": item.get("subject"),
                     "files": (item.get("files") or [])[:12],
@@ -1256,7 +1290,7 @@ def main(argv=None):
         description = limit_work_description(description)
         commit_id = commit_ids(grouped)
         log.info("报工内容：\n%s", description)
-        log.info("提交ID：%s", commit_id)
+        log.info("提交ID：%s（短哈希 %s）", commit_id, short_commit_ids(grouped))
         schedule_task(driver, task_name, day)
         report_created_task(driver, task_name, description, commit_id, grouped, day)
     finally:

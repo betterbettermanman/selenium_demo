@@ -44,6 +44,7 @@ TASK_DATE=
 TASK_TEMPLATE=开发任务填报-父任务模版.md
 WORK_DESCRIPTION_MAX_LENGTH=60
 REPO_ROOT=Git仓库扫描根目录
+GIT_AUTHOR=
 ```
 
 `REPO_ROOT` 可以包含多个 Git 仓库，脚本会递归扫描，并自动跳过 `.git`、`node_modules`、`target`、`dist` 等目录。例如：
@@ -53,6 +54,8 @@ REPO_ROOT=F:\workspace\qc\296
 ```
 
 迁移到其他电脑时，只需把该路径改为目标电脑上的实际仓库路径。`.env` 含有账号等敏感信息，不要提交或转发真实配置。
+
+`GIT_AUTHOR` 用于只统计本人的提交，填写 Git 用户名或邮箱，例如 `GIT_AUTHOR=caizq`；留空时自动使用各仓库 `git config user.name` 的值。多人协作的仓库中，其他人的提交不会被读取。
 
 `TASK_DATE` 用于指定任务日期，格式为 `YYYY-MM-DD`，例如 `TASK_DATE=2026-11-03`。`生成任务.py` 和 `新增任务_排产_报工.py` 都会读取该配置，Git 提交查询、任务查找、排产、报工及提交截图使用同一天；留空时使用运行当天。
 
